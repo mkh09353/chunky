@@ -168,6 +168,7 @@ import { availableWorkflowTargets } from "./workflow/router.ts"
 import { discoverSkills, loadSkill } from "./skills.ts"
 import { saveDisabledSkills, getSkillBinding as importedSkillBinding } from "./settings.ts"
 import { drainQueue, installSessionBus } from "./session-bus.ts"
+import { serveArtifactView } from "./orchestration/features/preview-artifacts.ts"
 import { handleMcpRequest, setMcpBaseUrl } from "./orchestration/mcp-http.ts"
 import { handleOrchestrationRoute, installOrchestrationNotifier, orchestrationFields } from "./orchestration/routes.ts"
 import { reconcileOrphanedTasks } from "./orchestration/tasks.ts"
@@ -966,6 +967,10 @@ const server = Bun.serve(withRequestLog(withCors({
     // Authenticate every request, including loopback. Query-token auth keeps
     // native EventSource-compatible clients working when headers are limited.
     const requestUrl = new URL(req.url)
+    if (requestUrl.pathname.startsWith("/api/artifacts/view/")) {
+      const artifact = await serveArtifactView(req, requestUrl)
+      if (artifact) return artifact
+    }
     const origin = req.headers.get("origin")
     if (origin && !ALLOWED_ORIGINS.has(origin)) return json({ error: "origin not allowed" }, 403, req)
     // This managed-server discovery response contains only public identity

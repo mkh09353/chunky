@@ -77,7 +77,7 @@ async function handleOne(msg: JsonRpc, binding: TokenBinding): Promise<unknown |
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "chunky", title: "Chunky orchestration", version: "1.0.0" },
         instructions:
-          "Chunky orchestration tools: delegate work to sub-agent threads on any harness (they report back automatically), search/read/message other threads, and work with personas.",
+          "Chunky orchestration tools: delegate work to sub-agent threads on any harness (they report back automatically), search/read/message other threads, and work with personas. Use html_render to show an inline chart, mockup, or page, and html_preview for a workspace HTML file with relative assets.",
       })
     }
     case "notifications/initialized":

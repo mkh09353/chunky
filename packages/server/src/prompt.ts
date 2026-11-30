@@ -235,6 +235,7 @@ ${toolsBlock}
 
 Guidelines:
 - Read a file before editing it; match its existing style and indentation.
+- Use html_render to show interactive HTML charts and mockups inline. Use html_preview for a workspace HTML file with relative assets, and reuse artifact_id to update a preview in place.
 - Use fffind to locate files and ffgrep for content search; use bash for everything else (ls, git, builds, tests).
 ${editGuideline}
 - Use write only for new files or full rewrites.

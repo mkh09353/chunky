@@ -20,5 +20,12 @@ function toLangchain(def: OrchestrationTool) {
   )
 }
 
-/** Built once: tool objects are stateless (identity comes from config). */
-export const orchestrationLangchainTools = ORCHESTRATION_TOOLS.map(toLangchain)
+let built: ReturnType<typeof toLangchain>[] | undefined
+/** Built on first use (tool objects are stateless; identity comes from config).
+ *  Lazy because agent.ts → here → tool-registry → features can form an import
+ *  cycle, and evaluating ORCHESTRATION_TOOLS at module load then depends on
+ *  which module happened to be imported first. */
+export function orchestrationLangchainTools(): ReturnType<typeof toLangchain>[] {
+  built ??= ORCHESTRATION_TOOLS.map(toLangchain)
+  return built
+}

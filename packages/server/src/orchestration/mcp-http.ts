@@ -8,7 +8,7 @@
 // caller is, so a harness can only act as the thread it is running for.
 import { randomBytes } from "node:crypto"
 import { ORCHESTRATION_TOOLS } from "./tool-registry.ts"
-import { harnessTools, mcpInputSchema, parseToolArguments, type McpExposure } from "./features/mcp-surface.ts"
+import { DEFERRED_CORE, harnessTools, mcpInputSchema, parseToolArguments, type McpExposure } from "./features/mcp-surface.ts"
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
@@ -49,7 +49,14 @@ export function mcpServerConfig(sessionId: string, harness: string, exposure: Mc
 }
 
 function exposedTools(exposure: McpExposure) {
-  return [...ORCHESTRATION_TOOLS, ...harnessTools(exposure)]
+  if (exposure === "full") return [...ORCHESTRATION_TOOLS, ...harnessTools("full")]
+  return [...ORCHESTRATION_TOOLS.filter((t) => DEFERRED_CORE.has(t.name)), ...harnessTools("deferred")]
+}
+
+/** Calls resolve against everything (a harness may call a tool it found via
+ *  search directly by name). */
+function callableTools() {
+  return [...ORCHESTRATION_TOOLS, ...harnessTools("full"), ...harnessTools("deferred")]
 }
 
 function toolList(exposure: McpExposure) {
@@ -89,7 +96,7 @@ async function handleOne(msg: JsonRpc, binding: TokenBinding): Promise<unknown |
       return reply({ tools: toolList(binding.exposure) })
     case "tools/call": {
       const name = msg.params?.name as string | undefined
-      const tool = exposedTools(binding.exposure).find((candidate) => candidate.name === name)
+      const tool = callableTools().find((candidate) => candidate.name === name)
       if (!tool) return fail(-32602, `unknown tool: ${name}`)
       try {
         const args = parseToolArguments(tool, msg.params?.arguments ?? {})

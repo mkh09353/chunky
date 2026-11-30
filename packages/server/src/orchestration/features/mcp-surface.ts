@@ -3,6 +3,7 @@ import type { StructuredTool } from "@langchain/core/tools"
 import type { RunnableConfig } from "@langchain/core/runnables"
 import type { AgentEvent } from "@chunky/protocol"
 import { z } from "zod"
+import { ORCHESTRATION_TOOLS } from "../tool-registry.ts"
 import { hasAppZoo } from "../../app-zoo.ts"
 import { emitToSession } from "../../session-bus.ts"
 import { Store } from "../../store.ts"
@@ -104,14 +105,30 @@ export function parseToolArguments(tool: OrchestrationTool, args: unknown) {
 }
 
 const deferredNames = new Set(["get_goal", "create_goal", "goal_complete", "goal_blocked", "update_todos"])
+
+/** Registry tools listed up front in deferred mode; every other registry tool
+ *  (browser, schedules, persona admin, queue, …) is found via chunky_tool_search. */
+export const DEFERRED_CORE = new Set([
+  "orchestrator_capabilities", "delegate_task", "task_status", "task_cancel", "task_list",
+  "thread_launch", "thread_list", "thread_search", "thread_read", "thread_send", "thread_wait",
+  "workspace_status", "ask_user", "pending_request", "submit_output", "html_render",
+  "persona_post_update", "persona_memory",
+])
+
+/** Everything reachable through search/call: bridged native tools plus the
+ *  registry tools that deferred mode doesn't list. Read at call time, so the
+ *  registry ↔ feature import cycle is harmless. */
+function searchable(): OrchestrationTool[] {
+  return [...availableBridge(), ...ORCHESTRATION_TOOLS.filter((t) => !DEFERRED_CORE.has(t.name))]
+}
 const search: OrchestrationTool = {
   name: "chunky_tool_search",
-  description: "Find additional Chunky tools by name or keyword. Returns tool names, descriptions and JSON input schemas for use with chunky_tool_call.",
+  description: "Find additional Chunky tools (browser control, schedules, notes, skills, review, sidekick, workflows, persona admin, queue, thread organize, …) by name or keyword. Returns tool names, descriptions and JSON input schemas for use with chunky_tool_call.",
   readOnly: true,
   shape: { query: z.string().max(500).describe("Tool name or keywords, such as notes, sidekick, or skills.") },
   async handler(_ctx, { query }) {
     const terms = (query as string).toLowerCase().match(/[a-z0-9]+/g) ?? []
-    const matches = availableBridge().filter((tool) => {
+    const matches = searchable().filter((tool) => {
       const searchable = `${tool.name} ${tool.description}`.toLowerCase()
       return terms.every((term) => searchable.includes(term))
     })
@@ -126,7 +143,7 @@ const call: OrchestrationTool = {
   description: "Call a Chunky tool found by chunky_tool_search. Pass its exact name and an arguments object matching its input schema.",
   shape: { name: z.string(), arguments: z.record(z.string(), z.unknown()) },
   async handler(ctx: OrchestrationContext, { name, arguments: args }) {
-    const tool = availableBridge().find((candidate) => candidate.name === name)
+    const tool = searchable().find((candidate) => candidate.name === name)
     if (!tool) throw new Error(`Unknown Chunky tool: ${name}`)
     return tool.handler(ctx, parseToolArguments(tool, args))
   },

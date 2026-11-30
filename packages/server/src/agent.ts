@@ -404,7 +404,7 @@ export function executorToolsFor(selection: AgentSelection, sessionId?: string) 
     updateTodos,
     shipGoal,
     ...sessionTools,
-    ...orchestrationLangchainTools.filter((tool) => browserToolAvailable(tool.name, browserTier)),
+    ...orchestrationLangchainTools().filter((tool) => browserToolAvailable(tool.name, browserTier)),
     workflow,
     manageModels,
     manageProvidersTool,

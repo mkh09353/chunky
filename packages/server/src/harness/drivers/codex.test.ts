@@ -197,6 +197,8 @@ test("starts a new app-server on the next turn after process exit", async () => 
 })
 
 test("paginates models and caches the catalog", async () => {
+  const { resetCodexModelCacheForTests } = await import("./codex.ts")
+  resetCodexModelCacheForTests()
   const expected = [
     { id: "first", name: "First", reasoning: true },
     { id: "second", name: "Second", reasoning: true },

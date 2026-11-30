@@ -353,6 +353,8 @@ function getServer(): Promise<CodexServer> {
 }
 
 let modelCache: { at: number; models: ModelInfo[] } | undefined
+/** Test seam: forget the cached catalog (module state is shared across test files). */
+export function resetCodexModelCacheForTests(): void { modelCache = undefined }
 let modelRequest: Promise<ModelInfo[]> | undefined
 
 async function discoverModels(): Promise<ModelInfo[]> {

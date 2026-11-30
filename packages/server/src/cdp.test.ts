@@ -21,3 +21,25 @@ describe("browser CDP pure helpers", () => {
     expect(result.refs.get("e2")).toBe(2)
   })
 })
+
+test("builds CDP commands for viewport and appearance overrides", async () => {
+  const { resizeBrowser, setBrowserAppearance } = await import("./orchestration/features/preview-browser.ts")
+  const calls: [string, unknown][] = []
+  const cdp = { async command<T>(method: string, params?: unknown) { calls.push([method, params]); return {} as T } }
+  await resizeBrowser(cdp, { width: 390, height: 844, device_scale: 2, mobile: true })
+  await resizeBrowser(cdp, { reset: true })
+  await setBrowserAppearance(cdp, "dark", true)
+  expect(calls).toEqual([
+    ["Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }],
+    ["Emulation.clearDeviceMetricsOverride", undefined],
+    ["Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }, { name: "prefers-reduced-motion", value: "reduce" }] }],
+  ])
+})
+
+test("wait inputs are passed as literal CSS and text arguments", async () => {
+  const { waitExpression } = await import("./orchestration/features/preview-browser.ts")
+  expect(waitExpression({ selector: 'a[data-value="x"]', text: '"dial"', url_contains: "#ready", network_idle: true })).toBe(
+    'Boolean(document.querySelector("a[data-value=\\"x\\"]")) && (document.body?.innerText ?? "").includes("\\"dial\\"") && location.href.includes("#ready") && document.readyState === "complete"',
+  )
+  expect(() => waitExpression({ timeout_ms: 20 })).toThrow("Specify")
+})

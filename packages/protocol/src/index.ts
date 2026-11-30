@@ -3,6 +3,20 @@
 
 export const DEFAULT_PORT = 4599
 
+export * from "./orchestration.ts"
+export * from "./features/hitl.ts"
+export * from "./features/mcp-surface.ts"
+export * from "./features/lifecycle.ts"
+export * from "./features/secrets.ts"
+export * from "./features/previews.ts"
+import type { HitlEvent } from "./features/hitl.ts"
+import type { McpSurfaceEvent } from "./features/mcp-surface.ts"
+import type { LifecycleEvent } from "./features/lifecycle.ts"
+import type { SecretsEvent, UsageHold } from "./features/secrets.ts"
+import type { PreviewsEvent } from "./features/previews.ts"
+export type { ArtifactHtmlEvent, ArtifactVideoEvent, PreviewsEvent } from "./features/previews.ts"
+import type { OrchestrationTask, PersonaUpdate, HarnessInfo } from "./orchestration.ts"
+
 /**
  * Events streamed from server -> client over SSE.
  * The `thread.*` events exist so the TUI can render nested threads later;
@@ -135,7 +149,7 @@ export interface ListeningPort {
   url: string | null  // server-suggested URL ("http://localhost:<port>/") when plausibly reachable, else null
 }
 export interface PromoteQueueRequest { delivery: "steer" | "interject" }
-export interface PromoteQueueResult { outcome: "promoted" | "already-running" | "not-found" }
+export interface PromoteQueueResult { outcome: "promoted" | "queued" | "already-running" | "not-found" }
 
 export type AgentEvent =
   | { type: "session.status"; sessionId: string; status: "idle" | "running" }
@@ -185,7 +199,7 @@ export type AgentEvent =
    * e.g. `fix tests (0f3a21c9)`) — clients render provenance instead of a
    * plain user bubble. */
   | { type: "message.user"; text: string; threadId?: string; from?: string; imageCount?: number }
-  | { type: "message.interjection"; sessionId: string; text: string; injected: boolean; imageCount?: number }
+  | { type: "message.interjection"; sessionId: string; text: string; injected: boolean; imageCount?: number; from?: string }
   | { type: "queue.changed"; sessionId: string; entries: QueueEntry[]; running: boolean }
   | { type: "message.start"; role: "assistant"; threadId?: string }
   | { type: "message.delta"; text: string; threadId?: string }
@@ -224,6 +238,19 @@ export type AgentEvent =
    *  OAuth session) that a client can resolve by re-running that provider's
    *  login flow; `provider` is the provider id to (re)authenticate. */
   | { type: "error"; message: string; threadId?: string; code?: "provider-auth"; provider?: string }
+  /** A delegated task this session started (or the task this session is
+   *  running for) changed state. Persisted so the transcript shows the card. */
+  | { type: "task.update"; sessionId: string; task: OrchestrationTask }
+  /** A persona posted a status update (live + persisted on the posting session). */
+  | { type: "persona.update"; update: PersonaUpdate }
+  /** Which harness/native session is running this session (live-only diagnostics). */
+  | { type: "harness.session"; sessionId: string; harness: string; nativeSessionId?: string; model?: string }
+  // Feature-stream events (see ./features/*.ts).
+  | HitlEvent
+  | McpSurfaceEvent
+  | LifecycleEvent
+  | SecretsEvent
+  | PreviewsEvent
 
 /** Lifecycle of a session goal. `active` runs the continuation loop; `paused`
  *  stops it (turn budget hit, interrupted, or user-paused) but keeps the goal;
@@ -474,6 +501,22 @@ export interface SessionSummary {
   /** Server-archived cold session; only returned for `archived=1` requests
    *  (and the mobile shell list). Never present on a live row. */
   archived?: boolean
+  /** Session that delegated this one (orchestration task child). */
+  parentSessionId?: string
+  taskId?: string
+  taskStatus?: "running" | "completed" | "failed" | "cancelled"
+  hasPendingRequest?: boolean
+  usageHold?: UsageHold
+  /** Pinned provider (e.g. `codex-cli`, `cursor`) when the session runs on one. */
+  provider?: string
+  model?: string
+  personaId?: string
+  /** Thread organization. The boolean fields are present on lifecycle-capable servers. */
+  pinned?: boolean
+  settledAt?: number
+  snoozedUntil?: number
+  unread?: boolean
+  userArchived?: boolean
 }
 export interface ListSessionsResponse {
   sessions: SessionSummary[]
@@ -789,6 +832,8 @@ export interface ProviderListRow {
   ready: boolean
   active: boolean
   auth: ProviderAuthInfo
+  /** Set for providers that run an external agent harness instead of Chunky's loop. */
+  harness?: HarnessInfo
 }
 export interface ProvidersListResponse { providers: ProviderListRow[] }
 
@@ -978,6 +1023,8 @@ export const ROUTES = {
 export interface AppBrowserEndpoint {
   /** DevTools port on 127.0.0.1. */
   cdpPort: number
+  /** The pane’s verified CDP page, when available. */
+  targetId?: string
   /** Convenience base, e.g. `http://127.0.0.1:9223` — append /json/version. */
   cdpUrl: string
   /** Which renderer the pane actually got. Only "cef" is CDP-drivable. */
@@ -992,6 +1039,8 @@ export interface AppBrowserEndpoint {
 /** Body for POST ROUTES.appBrowser. */
 export interface AppBrowserAnnounce {
   cdpPort: number
+  /** The pane’s verified CDP page, when available. */
+  targetId?: string
   renderer: "cef" | "native"
   debuggable: boolean
 }

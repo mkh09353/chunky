@@ -22,6 +22,7 @@ import { hasAppZoo } from "./app-zoo.ts"
 import { effectiveSidekickConfig, effectiveSidekickSeats, listSidekickSeats, resolveReviewSelection, sidekickFor, type AgentSelection } from "./providers/registry.ts"
 import { ANTHROPIC_SDK_ISOLATION_OPTIONS, anthropicAuthFailureState, anthropicOAuthEnvironment, describeAnthropicAuthFailure, setAnthropicAuthState } from "./providers/anthropic-sdk.ts"
 import { isProviderAuthFailure, ProviderAuthError, providerAuthLabel } from "./providers/auth-error.ts"
+import { resolveSecretValue } from "./secret-store.ts"
 import { promptTokensOf, usageForAnthropicCache, usageFromAnthropicAssistant, usageFromAnthropicResult } from "./usage.ts"
 import { cacheModelKey, noteRequest } from "./cache-watch.ts"
 import type { CacheContext, InputImage } from "./run.ts"
@@ -78,9 +79,11 @@ import { notes, notesInputShape } from "./tools/notes.ts"
 import { compact_context, compactContextInputShape, get_context_remaining, getContextRemainingInputShape } from "./tools/context.ts"
 import { papercut, papercutInputShape } from "./tools/papercut.ts"
 import { review, reviewInputShape } from "./tools/review.ts"
-import { browserTools, open_app_browser } from "./tools/browser.ts"
+import { browserToolAvailable } from "./orchestration/features/previews.ts"
 import { zooTools } from "./tools/zoo.ts"
 import { getFreshAccessToken, isMcpAuthorized } from "./mcp-auth.ts"
+import { ORCHESTRATION_TOOLS } from "./orchestration/tool-registry.ts"
+import { sessionForThread } from "./thread-context.ts"
 
 const SERVER_NAME = "chunky"
 const ALLOWED_TOOLS = [`mcp__${SERVER_NAME}__*`]
@@ -118,12 +121,13 @@ export const CHUNKY_TOOLS = [
   compact_context,
   papercut,
   review,
-  ...browserTools,
-  open_app_browser,
   request_api_key,
   ...zooTools,
 ]
-const SDK_TOOL_NAMES = new Set(CHUNKY_TOOLS.map((chunkyTool) => `mcp__${SERVER_NAME}__${chunkyTool.name}`))
+const SDK_TOOL_NAMES = new Set([
+  ...CHUNKY_TOOLS.map((chunkyTool) => `mcp__${SERVER_NAME}__${chunkyTool.name}`),
+  ...ORCHESTRATION_TOOLS.map((def) => `mcp__${SERVER_NAME}__${def.name}`),
+])
 const knownSessions = new Set<string>()
 
 /** File tools used by the SDK MCP server. Names intentionally remain read/edit. */
@@ -223,16 +227,6 @@ export function createChunkySdkMcpServer(
     emitToolProgress: (toolCallId: string, chunk: string) => emit({ type: "tool.progress", id: toolCallId, chunk }),
   } }
   const browserTier = appBrowserTier()
-  const appBrowserTools = browserTier === "cdp"
-    ? [...browserTools, open_app_browser]
-    : browserTier === "open" ? [open_app_browser] : []
-  const wrappedAppBrowserTools = appBrowserTools.map((browserTool: any) => wrapChunkyTool(
-    browserTool.name,
-    browserTool.description,
-    browserTool.schema.shape,
-    (args) => browserTool.invoke(args, runConfig),
-    emit,
-  ))
   const wrappedRequestApiKey = browserTier ? [wrapChunkyTool(
     request_api_key.name,
     request_api_key.description,
@@ -304,7 +298,6 @@ export function createChunkySdkMcpServer(
       wrapChunkyTool(compact_context.name, compact_context.description, compactContextInputShape, (args) => compact_context.invoke(args, runConfig), emit),
       wrapChunkyTool(papercut.name, papercut.description, papercutInputShape, (args) => papercut.invoke(args, runConfig), emit),
       ...wrappedRequestApiKey,
-      ...wrappedAppBrowserTools,
       ...wrappedZooTools,
       wrapChunkyTool(
         fileTools.edit.name,
@@ -420,6 +413,14 @@ export function createChunkySdkMcpServer(
         (args) => shipGoal.invoke(args, runConfig),
         emit,
       ),
+      ...ORCHESTRATION_TOOLS.filter((def) => browserToolAvailable(def.name, browserTier)).map((def) => wrapChunkyTool(
+        def.name,
+        def.description,
+        def.shape,
+        (args) => def.handler({ sessionId: sessionForThread(callerThreadId) ?? callerThreadId, threadId: callerThreadId }, args),
+        emit,
+        def.readOnly ? readOnly : undefined,
+      )),
     ] as any),
   })
 }
@@ -456,11 +457,18 @@ export async function externalMcpConfig(): Promise<{ servers: Record<string, unk
   const configured = loadSettings().mcpServers ?? {}
   const servers: Record<string, unknown> = {}
   const ids: string[] = []
+  const resolveValues = (values: Record<string, string> = {}) =>
+    Object.fromEntries(Object.entries(values).map(([key, value]) => [key, resolveSecretValue(value)]))
   for (const [id, config] of Object.entries(configured)) {
     if (config.enabled === false) continue
     try {
-      const access = await getFreshAccessToken(id)
-      servers[id] = { type: "http", url: config.url, headers: { Authorization: `Bearer ${access}` } }
+      if (config.type === "stdio") {
+        servers[id] = { type: "stdio", command: config.command, args: config.args, env: resolveValues(config.env) }
+      } else {
+        const headers = resolveValues(config.headers)
+        if (config.oauth) headers.Authorization = `Bearer ${await getFreshAccessToken(id)}`
+        servers[id] = { type: "http", url: config.url, headers }
+      }
       ids.push(id)
     } catch {
       // Unconfigured/unauthorized external MCP servers are absent by design.
@@ -502,6 +510,7 @@ export async function buildAnthropicOptions(
         repoMemory: readRepoMemory(workspace, threadId),
       }),
     ...ANTHROPIC_SDK_ISOLATION_OPTIONS,
+    mcpServersDelivery: "initialize",
     mcpServers: {
       [SERVER_NAME]: createChunkySdkMcpServer(threadId, emit, eventThreadId, workspace, repositoryLess),
       ...external.servers,

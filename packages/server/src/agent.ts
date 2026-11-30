@@ -55,6 +55,7 @@ import { goto_definition, find_references } from "./tools/codegraph.ts"
 import { goalTools } from "./tools/goal.ts"
 import { read } from "./tools/read.ts"
 import { sessionTools } from "./tools/sessions.ts"
+import { orchestrationLangchainTools } from "./orchestration/langchain-tools.ts"
 import { shipGoal } from "./tools/ship.ts"
 import { sidekick } from "./tools/sidekick.ts"
 import { spawnThread } from "./tools/spawn-thread.ts"
@@ -72,7 +73,7 @@ import { recall } from "./tools/recall.ts"
 import { updateTodos } from "./tools/todos.ts"
 import { resolveFileToolProfile } from "./settings.ts"
 import { hashlineRead, hashlineEdit } from "./tools/hashline/index.ts"
-import { browserTools, open_app_browser } from "./tools/browser.ts"
+import { browserToolAvailable } from "./orchestration/features/previews.ts"
 import { appBrowserTier, onAppBrowserTierChange } from "./app-browser.ts"
 import { hasAppZoo, onAppZooChange } from "./app-zoo.ts"
 import { zooTools } from "./tools/zoo.ts"
@@ -403,13 +404,13 @@ export function executorToolsFor(selection: AgentSelection, sessionId?: string) 
     updateTodos,
     shipGoal,
     ...sessionTools,
+    ...orchestrationLangchainTools().filter((tool) => browserToolAvailable(tool.name, browserTier)),
     workflow,
     manageModels,
     manageProvidersTool,
     manageSkillReposTool,
     ...skillTools,
     ...(browserTier ? [request_api_key] : []),
-    ...(browserTier === "cdp" ? [...browserTools, open_app_browser] : browserTier === "open" ? [open_app_browser] : []),
     ...(hasAppZoo() ? zooTools : []),
     ...(advisorSel ? [advisor] : []),
     ...(reviewSel ? [review] : []),

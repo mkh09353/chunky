@@ -281,7 +281,16 @@ db.exec(`
 
 // Mirror the complete, migrated durable schema exactly. Incognito rows never
 // use the durable connection; this copy only defines the in-process database.
-for (const row of db.query("SELECT sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL").all() as Array<{ sql: string }>) memoryDb.exec(row.sql)
+// Virtual (FTS) tables and their shadow tables are durable-only indexes
+// (orchestration/search.ts) and cannot be recreated from their CREATE text.
+{
+  const tables = db.query("SELECT name, sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL").all() as Array<{ name: string; sql: string }>
+  const virtual = tables.filter((t) => /^CREATE VIRTUAL TABLE/i.test(t.sql)).map((t) => t.name)
+  for (const row of tables) {
+    if (virtual.some((v) => row.name === v || row.name.startsWith(`${v}_`))) continue
+    memoryDb.exec(row.sql)
+  }
+}
 memoryDb.exec("CREATE INDEX IF NOT EXISTS session_turns_start ON session_turns(session_id, start_event_seq DESC)")
 {
   const cols = memoryDb.query("PRAGMA table_info(delegations)").all() as { name: string }[]

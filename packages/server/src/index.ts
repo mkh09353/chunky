@@ -168,6 +168,23 @@ import { availableWorkflowTargets } from "./workflow/router.ts"
 import { discoverSkills, loadSkill } from "./skills.ts"
 import { saveDisabledSkills, getSkillBinding as importedSkillBinding } from "./settings.ts"
 import { drainQueue, installSessionBus } from "./session-bus.ts"
+import { serveArtifactView } from "./orchestration/features/preview-artifacts.ts"
+import { handleMcpRequest, setMcpBaseUrl } from "./orchestration/mcp-http.ts"
+import { handleOrchestrationRoute, installOrchestrationNotifier, orchestrationFields } from "./orchestration/routes.ts"
+import { reconcileOrphanedRequests } from "./orchestration/hitl-requests.ts"
+import { installHitlDelivery, mutateQueue, promoteQueuedPrompt, type HitlMessage } from "./orchestration/hitl-delivery.ts"
+import { steerHarness } from "./harness/run.ts"
+import { cancelTask, reconcileOrphanedTasks, trackResumedTask } from "./orchestration/tasks.ts"
+import { Tasks } from "./orchestration/db.ts"
+import { cancelUsageHold, listUsageHolds, startUsageHoldRecovery, stopUsageHoldRecovery, usageHoldFor } from "./usage-holds.ts"
+import { cancelSecretRequests } from "./secret-requests.ts"
+import { rearmSecretFileExpiry } from "./secret-store.ts"
+import { startPersonaScheduler, stopPersonaScheduler } from "./orchestration/personas.ts"
+import { noteOrganizationEvent, noteThreadActivity, startSnoozeScheduler, stopSnoozeScheduler } from "./orchestration/thread-organization.ts"
+import { startScheduleScheduler, stopScheduleScheduler } from "./orchestration/scheduled-tasks.ts"
+import { handleScheduledWebhook } from "./orchestration/features/lifecycle.ts"
+import { indexSession } from "./orchestration/search.ts"
+import { harnessDriverForProvider, harnessInfo, shutdownHarnesses } from "./harness/registry.ts"
 import { InterjectionBuffer, PromptQueue, formatInterjection } from "./prompt-queue.ts"
 import { cacheColdPayload, checkCacheCold, exceedsGuard } from "./cache-watch.ts"
 import { getFinder } from "./fff.ts"
@@ -236,10 +253,11 @@ type Subscriber = LegacySubscriber | V2Subscriber
 const live = new Map<string, Set<Subscriber>>()
 // AbortController for each session's in-flight turn, so /interrupt can cancel it.
 const running = new Map<string, AbortController>()
+const requestSignals = new Map<string, AbortSignal>()
 // The in-flight turn's completion promise, so a steer can abort the current turn
 // and WAIT for it to fully tear down before starting the superseding one — that
 // ordering (old idle → message.user → new running) keeps the stream flicker-free.
-const runDone = new Map<string, Promise<void>>()
+const runDone = new Map<string, Promise<boolean>>()
 const promptQueues = new Map<string, PromptQueue>()
 const interjections = new Map<string, InterjectionBuffer>()
 const queueBusy = new Set<string>()
@@ -359,6 +377,8 @@ const liveOnlyEvent = (ev: AgentEvent): boolean =>
 function emitTo(sessionId: string, ev: AgentEvent): void {
   const persist = ev.type !== "tool.progress" && ev.type !== "session.rewound" && ev.type !== "background.changed" && ev.type !== "ports.changed" && ev.type !== "context.compaction_failed"
   if (persist) coalescePersistedMessage(sessionId, ev)
+  noteOrganizationEvent(sessionId, ev)
+  if (ev.type === "usage.hold" || ev.type === "usage.resumed" || ev.type === "usage.hold_cancelled") notifyShellSessionChanged(sessionId)
   const set = live.get(sessionId)
   if (!set) return
   const legacyFrame = encoder.encode(sse(ev))
@@ -380,7 +400,7 @@ function emitTo(sessionId: string, ev: AgentEvent): void {
 /** Root run OR any live delegate — the same rule the per-repo list route uses,
  *  so shell rows and /api/sessions can never disagree about a session. */
 function sessionBusy(sessionId: string): boolean {
-  return running.has(sessionId) || hasLiveThreadDelegates(sessionId) || hasRunningDetachedSpawns(sessionId)
+  return running.has(sessionId) || hasLiveThreadDelegates(sessionId) || hasRunningDetachedSpawns(sessionId) || usageHoldFor(sessionId) !== null
 }
 
 /** Store + registry reads behind the repo/branch/worktree summary fields. The
@@ -402,7 +422,7 @@ const sessionGitLookup: SessionGitLookup = {
  *  delta, so it must never cost a subprocess per row. Absent fields are normal
  *  and mean "client renders flat". */
 function gitFieldsFor(session: SessionSummary): SessionSummary {
-  return { ...session, ...(session.repositoryScope === "none" ? {} : sessionGitFields(session.sessionId, session.workspace ?? "", sessionGitLookup)) }
+  return { ...session, ...(session.repositoryScope === "none" ? {} : sessionGitFields(session.sessionId, session.workspace ?? "", sessionGitLookup)), ...orchestrationFields(session.sessionId) }
 }
 
 /** The mobile shell intentionally contains only the public SessionSummary fields.
@@ -537,9 +557,9 @@ function startRun(
   sessionId: string,
   text: string,
   images?: InputImage[],
-  options?: { suppressCacheWarning?: boolean; wakeProvenance?: DetachedWakeProvenance },
+  options?: { suppressCacheWarning?: boolean; wakeProvenance?: DetachedWakeProvenance; outputId?: string },
   turn?: number,
-): Promise<void> {
+): Promise<boolean> {
   const workspace = Store.workspaceOf(sessionId)
   if (workspace) {
     const key = memoryRepoKey(workspace)
@@ -547,62 +567,59 @@ function startRun(
     if (timer) { clearTimeout(timer); dreamTimers.delete(key) }
   }
   const ac = new AbortController()
+  const requestLifetime = new AbortController()
   running.set(sessionId, ac)
+  noteThreadActivity(sessionId, "activity")
+  requestSignals.set(sessionId, AbortSignal.any([ac.signal, requestLifetime.signal]))
   notifyShellSessionChanged(sessionId)
-  const done = runAgent(sessionId, text, (ev) => emitTo(sessionId, ev), images, ac, {
+  let failed = false
+  const done = runAgent(sessionId, text, (ev) => {
+    if (ev.type === "error" && !ev.threadId) failed = true
+    emitTo(sessionId, ev)
+  }, images, ac, {
     ...options,
     turnIndex: turn,
     onToolBoundary: (): InterjectionBoundary | undefined => {
       const notes = drainInterjections(sessionId)
       return notes.length ? {
-        prompts: notes.map((note) => formatInterjection(note.text)),
+        prompts: notes.map((note) => note.from ? note.prompt ?? note.text : formatInterjection(note.prompt ?? note.text)),
         texts: notes.map((note) => note.text),
         images: notes.map((note) => note.images),
       } : undefined
     },
   })
+    .then(() => !failed && !ac.signal.aborted)
     .catch((err) => {
       emitTo(sessionId, { type: "error", message: databaseErrorMessage(err) })
       emitTo(sessionId, { type: "session.status", sessionId, status: "idle" })
+      return false
     })
     .finally(() => {
       if (turn != null) Store.completeTurn(sessionId, turn, anchorLatestCheckpoint(sessionId, turn))
       if (turn === 1 || turn === 2) void autoTitleSession(sessionId, turn, (ev) => emitTo(sessionId, ev))
+      requestLifetime.abort()
       if (running.get(sessionId) === ac) {
+        cancelSecretRequests(sessionId)
         running.delete(sessionId)
+        noteThreadActivity(sessionId, "finish")
+        requestSignals.delete(sessionId)
         notifyShellSessionChanged(sessionId)
       }
       if (runDone.get(sessionId) === done) runDone.delete(sessionId)
       scheduleDream(sessionId)
+      try { indexSession(sessionId) } catch { /* search index is best effort */ }
       drainQueue(sessionId)
       queueBusy.delete(sessionId)
       const leftovers = drainInterjections(sessionId)
       if (leftovers.length) {
         const queue = promptQueues.get(sessionId) ?? new PromptQueue()
         for (const note of leftovers) {
-          try { queue.enqueue({ prompt: formatInterjection(note.text), shown: note.text, images: note.images, kind: "interject" }) }
+          try { queue.enqueue({ prompt: note.from ? note.prompt ?? note.text : formatInterjection(note.prompt ?? note.text), shown: note.text, from: note.from, images: note.images, kind: "interject" }) }
           catch { emitTo(sessionId, { type: "error", message: "interjection queue is full; message discarded" }); break }
         }
         promptQueues.set(sessionId, queue)
       }
-      if (!running.has(sessionId)) {
-        const next = promptQueues.get(sessionId)?.shift()
-        if (next) {
-          queueBusy.add(sessionId)
-          emitTo(sessionId, { type: "queue.changed", sessionId, entries: promptQueues.get(sessionId)?.snapshot() ?? [], running: false })
-          const nextTurn = next.shown ? beginUserTurn(sessionId, next.shown) : undefined
-          if (next.shown || next.images?.length) {
-            emitTo(sessionId, {
-              type: "message.user",
-              text: next.shown,
-              ...(next.images?.length ? { imageCount: next.images.length } : {}),
-            })
-          }
-          void startRun(sessionId, next.prompt, next.images, undefined, nextTurn)
-        } else {
-          emitTo(sessionId, { type: "queue.changed", sessionId, entries: [], running: false })
-        }
-      }
+      drainPromptQueue(sessionId)
     })
   runDone.set(sessionId, done)
   return done
@@ -616,6 +633,16 @@ function drainInterjections(sessionId: string) {
   return notes
 }
 
+function drainPromptQueue(sessionId: string): void {
+  if (running.has(sessionId)) return
+  const queue = promptQueues.get(sessionId)
+  const next = usageHoldFor(sessionId) ? undefined : queue?.shift()
+  emitTo(sessionId, { type: "queue.changed", sessionId, entries: queue?.snapshot() ?? [], running: false })
+  if (!next) return
+  queueBusy.add(sessionId)
+  startQueuedPrompt(sessionId, next)
+}
+
 /** Abort any in-flight turn for a session, then start a fresh agent run.
  *  Shared by the message route and the goal set/resume routes (a goal kickoff
  *  is just a run whose prompt the server supplies). */
@@ -627,6 +654,7 @@ function dispatchRun(
   turn?: number,
 ): void {
   running.get(sessionId)?.abort()
+  cancelSecretRequests(sessionId)
   void startRun(sessionId, text, images, options, turn)
 }
 
@@ -642,19 +670,8 @@ async function deliverMessage(
   delivery: "auto" | "queue" | "interject" | "steer",
   force: boolean,
 ): Promise<Response> {
-  if ((delivery === "interject" || delivery === "steer") && running.has(sessionId)) {
-    const buffer = interjections.get(sessionId) ?? new InterjectionBuffer()
-    const note = { id: randomUUID(), text: visibleText, images }
-    if (delivery === "steer") steerAtBoundary(buffer, note, () => detachThreadForSteer(sessionId))
-    else buffer.push(note)
-    interjections.set(sessionId, buffer)
-    emitTo(sessionId, {
-      type: "message.interjection",
-      sessionId,
-      text: visibleText,
-      injected: false,
-      ...(images?.length ? { imageCount: images.length } : {}),
-    })
+  if ((delivery === "interject" || delivery === "steer") &&
+      await trySteer(sessionId, { prompt: text, shown: visibleText, images }, delivery)) {
     return new Response(null, { status: 202, headers: corsHeaders(req) })
   }
 
@@ -670,7 +687,7 @@ async function deliverMessage(
   if (retiring) return retiring
   if (visibleText) Store.setTitleIfDefault(sessionId, visibleText)
 
-  if (running.has(sessionId) || queueBusy.has(sessionId)) {
+  if (running.has(sessionId) || queueBusy.has(sessionId) || usageHoldFor(sessionId)) {
     const queue = promptQueues.get(sessionId) ?? new PromptQueue()
     try { queue.enqueue({ prompt: text, shown: visibleText, images, kind: "prompt" }) }
     catch { return json({ error: "prompt queue is full" }, 429) }
@@ -690,6 +707,68 @@ async function deliverMessage(
   dispatchRun(sessionId, text, images, { suppressCacheWarning: force }, turn)
   return new Response(null, { status: 202, headers: corsHeaders(req) })
 }
+
+async function trySteer(sessionId: string, message: HitlMessage, delivery: "steer" | "interject") {
+  const done = runDone.get(sessionId)
+  if (!done || message.beforeStart) return null
+  const { prompt, shown, from, images } = message
+  if (harnessDriverForProvider(effectiveSessionSelection(sessionId).provider)) {
+    if (delivery !== "steer" || images?.length || !await steerHarness(sessionId, prompt).catch(() => false)) return null
+  } else {
+    const buffer = interjections.get(sessionId) ?? new InterjectionBuffer()
+    const note = { id: randomUUID(), text: shown, prompt, from, images }
+    if (delivery === "steer") steerAtBoundary(buffer, note, () => detachThreadForSteer(sessionId))
+    else buffer.push(note)
+    interjections.set(sessionId, buffer)
+  }
+  emitTo(sessionId, {
+    type: "message.interjection", sessionId, text: shown, from, injected: false,
+    ...(images?.length ? { imageCount: images.length } : {}),
+  })
+  return { done }
+}
+
+function startQueuedPrompt(sessionId: string, entry: HitlMessage): void {
+  entry.beforeStart?.()
+  const turn = entry.shown ? beginUserTurn(sessionId, entry.shown) : undefined
+  if (entry.shown || entry.images?.length) {
+    emitTo(sessionId, {
+      type: "message.user", text: entry.shown, from: entry.from,
+      ...(entry.images?.length ? { imageCount: entry.images.length } : {}),
+    })
+  }
+  const done = AsyncLocalStorageProviderSingleton.getInstance().run(undefined,
+    () => startRun(sessionId, entry.prompt, entry.images, undefined, turn))
+  void done.then(entry.done, entry.done)
+}
+
+function emitQueueChanged(sessionId: string): void {
+  emitTo(sessionId, {
+    type: "queue.changed", sessionId, entries: promptQueues.get(sessionId)?.snapshot() ?? [], running: running.has(sessionId),
+  })
+}
+
+installHitlDelivery({
+  // Runs now report success as a boolean; steering callers only need "settled".
+  steer: async (sessionId, message, delivery) => {
+    const steered = await trySteer(sessionId, message, delivery)
+    return steered && { done: steered.done.then(() => undefined) }
+  },
+  enqueue(sessionId, message) {
+    if (!running.has(sessionId)) {
+      startQueuedPrompt(sessionId, message)
+      return "now"
+    }
+    const queue = promptQueues.get(sessionId) ?? new PromptQueue()
+    queue.enqueue({ ...message, kind: "prompt" })
+    promptQueues.set(sessionId, queue)
+    emitQueueChanged(sessionId)
+    return "queued"
+  },
+  queue: (id) => promptQueues.get(id),
+  changed: emitQueueChanged,
+  start: startQueuedPrompt,
+})
 
 /** Record a visible root user turn before its transcript event so rewind can
  * remove that event and everything after it. Snapshot failure is intentional
@@ -730,11 +809,12 @@ installSessionBus({
   },
   emitEvent(sessionId, ev) {
     emitTo(sessionId, ev)
+    if (ev.type === "request.update") notifyShellSessionChanged(sessionId)
   },
   emitLiveEvent(sessionId, ev) {
     emitLiveTo(sessionId, ev)
   },
-  dispatch(sessionId, text) {
+  dispatch(sessionId, text, outputId) {
     // A bus delivery can originate INSIDE another session's tool call
     // (send_to_session, ship_goal). Run the new session's turn on a CLEARED
     // async-local store so its LLM tokens stream only through its own
@@ -743,17 +823,30 @@ installSessionBus({
     const turns = busTurns.get(sessionId)
     const turn = turns?.shift()
     if (turns?.length === 0) busTurns.delete(sessionId)
-    return AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () => startRun(sessionId, text, undefined, undefined, turn))
+    return AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () => startRun(sessionId, text, undefined, outputId ? { outputId } : undefined, turn))
   },
   isRunning(sessionId) {
     return running.has(sessionId)
+  },
+  signal(sessionId) {
+    return requestSignals.get(sessionId)
+  },
+  isHeld(sessionId) {
+    return usageHoldFor(sessionId) !== null
+  },
+  interrupt(sessionId) {
+    const ac = running.get(sessionId)
+    if (!ac) return false
+    ac.abort()
+    cancelSecretRequests(sessionId)
+    return true
   },
 })
 
 // Background tasks must not inherit an ambient tool-call AsyncLocalStorage
 // context: their wake turns belong exclusively to their owning session.
 installBackgroundDispatcher({
-  isRunning: (sessionId) => running.has(sessionId),
+  isRunning: (sessionId) => running.has(sessionId) || usageHoldFor(sessionId) !== null,
   wake(sessionId, prompt, shownText, from, provenance) {
     const turn = beginUserTurn(sessionId, shownText)
     emitTo(sessionId, { type: "message.user", text: shownText, from: from ?? "monitor" })
@@ -871,7 +964,9 @@ function withRequestLog<T extends { fetch: (req: Request, ...args: any[]) => Res
     async fetch(req: Request, ...args: any[]): Promise<Response> {
       const started = performance.now()
       const response = await fetch(req, ...args)
-      console.log(`[http] ${req.method} ${new URL(req.url).pathname} ${response.status} ${(performance.now() - started).toFixed(1)}ms`)
+      const pathname = new URL(req.url).pathname
+      const loggedPath = pathname.startsWith("/hooks/") ? "/hooks/[redacted]" : pathname
+      console.log(`[http] ${req.method} ${loggedPath} ${response.status} ${(performance.now() - started).toFixed(1)}ms`)
       return response
     },
   } as T
@@ -884,6 +979,10 @@ const server = Bun.serve(withRequestLog(withCors({
     // Authenticate every request, including loopback. Query-token auth keeps
     // native EventSource-compatible clients working when headers are limited.
     const requestUrl = new URL(req.url)
+    if (requestUrl.pathname.startsWith("/api/artifacts/view/")) {
+      const artifact = await serveArtifactView(req, requestUrl)
+      if (artifact) return artifact
+    }
     const origin = req.headers.get("origin")
     if (origin && !ALLOWED_ORIGINS.has(origin)) return json({ error: "origin not allowed" }, 403, req)
     // This managed-server discovery response contains only public identity
@@ -912,6 +1011,12 @@ const server = Bun.serve(withRequestLog(withCors({
     // its own (no application route is dispatched) and lets real webviews make
     // the subsequent authenticated request.
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(req) })
+    // Harness agents reach the orchestration MCP endpoint with per-session
+    // tokens (never the server token), checked inside the handler.
+    if (requestUrl.pathname === "/mcp") return handleMcpRequest(req)
+    if (requestUrl.pathname.startsWith("/hooks/")) {
+      return refuseWhileRetiring(req) ?? handleScheduledWebhook(req, requestUrl)
+    }
     const token = getServerToken()
     if (req.headers.get("authorization") !== `Bearer ${token}` && requestUrl.searchParams.get("token") !== token) return json({ error: "unauthorized" }, 401, req)
 
@@ -924,6 +1029,14 @@ const server = Bun.serve(withRequestLog(withCors({
       if (req.method === "POST") serverLeases.attach(body.token)
       else serverLeases.release(body.token)
       return json({ leases: serverLeases.size })
+    }
+
+    // Orchestration + feature routes (harnesses, search, tasks, personas, and
+    // everything registered in orchestration/features/*). Each returns null for
+    // requests it doesn't own, so existing routes below are unaffected.
+    if (pathname.startsWith("/api/")) {
+      const handled = await handleOrchestrationRoute(req, url, (body, status) => json(body, status, req))
+      if (handled) return handled
     }
 
     if (req.method === "GET" && pathname === ROUTES.updateStatus) {
@@ -966,7 +1079,7 @@ const server = Bun.serve(withRequestLog(withCors({
     // ---- Remote MCP / OAuth routes ----
     if (req.method === "GET" && pathname === ROUTES.mcpServers) {
       const configured = loadSettings().mcpServers ?? {}
-      const servers = Object.entries(configured).map(([id, cfg]) => ({ id, url: cfg.url, enabled: cfg.enabled !== false, status: cfg.enabled === false ? "unconfigured" as const : isMcpAuthorized(id) ? "connected" as const : "needs-auth" as const }))
+      const servers = Object.entries(configured).map(([id, cfg]) => ({ id, url: cfg.type === "stdio" ? "" : cfg.url, enabled: cfg.enabled !== false, status: cfg.enabled === false ? "unconfigured" as const : isMcpAuthorized(id) ? "connected" as const : "needs-auth" as const }))
       return json({ servers } satisfies McpServersResponse)
     }
     const mcpMatch = pathname.match(/^\/api\/mcp\/([^/]+)\/(authorize|status|logout)$/)
@@ -1018,7 +1131,9 @@ const server = Bun.serve(withRequestLog(withCors({
     if (req.method === "GET" && pathname === "/api/providers") {
       const active = activeProviderId()
       return json({
-        providers: listProviders(new URL(req.url).searchParams.get("session")).map((p): ProviderListRow => {
+        providers: await Promise.all(listProviders(new URL(req.url).searchParams.get("session")).map(async (p): Promise<ProviderListRow> => {
+          const driver = p.runtime === "harness" ? harnessDriverForProvider(p.id) : undefined
+          const harness = driver ? await harnessInfo(driver) : undefined
           const auth = providerAuthInfo(p)
           return {
             id: p.id,
@@ -1028,8 +1143,9 @@ const server = Bun.serve(withRequestLog(withCors({
             ready: providerReady(p, auth),
             active: p.id === active,
             auth,
+            ...(harness ? { harness } : {}),
           }
-        }),
+        })),
       } satisfies ProvidersListResponse)
     }
 
@@ -1988,7 +2104,6 @@ const server = Bun.serve(withRequestLog(withCors({
       if (scope !== null && scope !== "none") return json({ error: "scope must be none" }, 400)
       if (scope === "none" && (repoId || url.searchParams.has("cwd"))) return json({ error: "scope=none cannot be combined with repo or cwd" }, 400)
       if (scope === "none" && archived) return json({ error: "scope=none cannot be combined with archived" }, 400)
-      if (scope === "none") return json({ sessions: Store.list(undefined, "none") })
       const repo = repoId ? repoById(repoId) : activeRepo()
       const cwd = url.searchParams.get("cwd")
       // A repository tab means "this repo AND its linked worktrees": a
@@ -1996,7 +2111,7 @@ const server = Bun.serve(withRequestLog(withCors({
       // exact-match list would drop it from every tab in the app. An explicit
       // `cwd` is a precise question and keeps the exact-match answer.
       const workspace = cwd ? canonicalWorkspace(cwd) : repo?.path
-      const rows = cwd || !workspace
+      const rows = scope === "none" ? Store.list(undefined, "none") : cwd || !workspace
         ? (archived ? Store.listArchived(workspace) : Store.list(workspace))
         : (archived ? Store.listArchivedByWorkspaces : Store.listByWorkspaces)(repoWorkspaceSet(workspace, (paths) => Store.worktreeWorkspacesUnder(paths)))
       const sessions = rows.map((session) => gitFieldsFor({
@@ -2075,11 +2190,9 @@ const server = Bun.serve(withRequestLog(withCors({
     if (queueRoute) {
       const [, sessionId, entryId, action] = queueRoute
       if (!Store.exists(sessionId)) return json({ error: "unknown session" }, 404)
-      const queue = promptQueues.get(sessionId)
       if (req.method === "DELETE" && !action) {
-        const removed = queue?.remove(entryId) != null
+        const removed = mutateQueue(sessionId, "cancel", entryId, {}) != null
         if (!removed) return json({ error: "unknown queue entry" }, 404)
-        emitTo(sessionId, { type: "queue.changed", sessionId, entries: queue!.snapshot(), running: running.has(sessionId) })
         return json({ removed: true })
       }
       if (req.method === "POST" && action === "promote") {
@@ -2089,15 +2202,7 @@ const server = Bun.serve(withRequestLog(withCors({
         // Do not claim an entry when a retiring server cannot resubmit it.
         const retiring = refuseWhileRetiring(req)
         if (retiring) return retiring
-        // take() is synchronous with the queue drainer's shift(): once this
-        // returns an entry, no drain can claim it; once drained, do nothing.
-        const claimed = queue?.take(entryId) ?? { outcome: "not-found" as const }
-        if (claimed.outcome !== "removed") {
-          return json({ outcome: claimed.outcome === "drained" ? "already-running" : "not-found" } satisfies PromoteQueueResult)
-        }
-        emitTo(sessionId, { type: "queue.changed", sessionId, entries: queue!.snapshot(), running: running.has(sessionId) })
-        await deliverMessage(req, sessionId, claimed.entry.prompt, claimed.entry.shown, claimed.entry.images, body.delivery, true)
-        return json({ outcome: "promoted" } satisfies PromoteQueueResult)
+        return json({ outcome: await promoteQueuedPrompt(sessionId, entryId, body.delivery) } satisfies PromoteQueueResult)
       }
       return new Response("not found", { status: 404, headers: corsHeaders(req) })
     }
@@ -2482,6 +2587,7 @@ const server = Bun.serve(withRequestLog(withCors({
         const ac = running.get(sessionId)
         if (ac) ac.abort()
         else reconcileStaleRun(sessionId)
+        cancelSecretRequests(sessionId)
         interjections.delete(sessionId)
         return new Response(null, { status: 202, headers: corsHeaders(req) })
       }
@@ -2535,6 +2641,9 @@ const server = Bun.serve(withRequestLog(withCors({
           }
 
           // Set a new objective and immediately start working toward it.
+          if (usageHoldFor(sessionId) && ((typeof body.objective === "string" && body.objective.trim()) || body.action === "resume")) {
+            return json({ error: "Resume or cancel the usage hold before starting a goal." }, 409)
+          }
           if (typeof body.objective === "string" && body.objective.trim()) {
             const now = Date.now()
             const maxTurns =
@@ -2568,10 +2677,12 @@ const server = Bun.serve(withRequestLog(withCors({
           // Lifecycle actions on an existing goal.
           if (body.action === "pause") {
             running.get(sessionId)?.abort() // stop the in-flight turn; the loop halts
+            cancelSecretRequests(sessionId)
             const paused = Store.updateGoal(sessionId, { status: "paused" })
             if (paused) {
               emitTo(sessionId, { type: "goal.update", sessionId, goal: toSnapshot(paused), message: "⏸ Goal paused." })
             }
+            cancelUsageHold(sessionId)
             return json({ goal: paused ? toSnapshot(paused) : null })
           }
           if (body.action === "resume") {
@@ -2592,7 +2703,9 @@ const server = Bun.serve(withRequestLog(withCors({
           }
           if (body.action === "clear") {
             running.get(sessionId)?.abort()
+            cancelSecretRequests(sessionId)
             Store.clearGoal(sessionId)
+            cancelUsageHold(sessionId)
             emitTo(sessionId, { type: "goal.update", sessionId, goal: null, message: "Goal cleared." })
             return json({ goal: null })
           }
@@ -2669,7 +2782,7 @@ if (startupVersion) {
   timer.unref?.()
   stopVersionStalenessPoller = () => clearInterval(timer)
 }
-const runArchiveSweep = () => void sweepArchives(Date.now(), new Set(running.keys())).catch((error) => console.warn(`[archive] sweep failed: ${(error as Error).message}`))
+const runArchiveSweep = () => void sweepArchives(Date.now(), new Set([...running.keys(), ...listUsageHolds().map((hold) => hold.sessionId)])).catch((error) => console.warn(`[archive] sweep failed: ${(error as Error).message}`))
 // Delay the boot sweep so its full event scan does not compete with client startup.
 const archiveBootSweep = setTimeout(runArchiveSweep, ARCHIVE_BOOT_SWEEP_DELAY_MS)
 archiveBootSweep.unref()
@@ -2695,10 +2808,33 @@ const shutdown = () => {
   for (const controller of running.values()) controller.abort()
   relayUplink?.stop()
   relayUplink = undefined
+  stopPersonaScheduler()
+  stopSnoozeScheduler()
+  stopScheduleScheduler()
+  stopUsageHoldRecovery()
+  shutdownHarnesses()
   server.stop(true)
 }
 process.once("SIGTERM", shutdown)
 process.once("SIGINT", shutdown)
+
+setMcpBaseUrl(`http://127.0.0.1:${server.port}`)
+installOrchestrationNotifier((sessionId) => notifyShellSessionChanged(sessionId))
+rearmSecretFileExpiry()
+startUsageHoldRecovery({
+  onResumed: trackResumedTask,
+  onCancelled(sessionId) {
+    const task = Tasks.forChild(sessionId)
+    if (task?.status === "running") void cancelTask(task.taskId, "usage hold cancelled")
+    drainQueue(sessionId)
+    drainPromptQueue(sessionId)
+  },
+})
+try { reconcileOrphanedTasks() } catch (err) { console.warn("[@chunky/server] task reconcile failed", err) }
+try { reconcileOrphanedRequests() } catch (err) { console.warn("[@chunky/server] request reconcile failed", err) }
+startPersonaScheduler()
+startSnoozeScheduler()
+startScheduleScheduler(`http://127.0.0.1:${server.port}`, () => drain.draining)
 
 console.log(
   `[@chunky/server] listening on http://localhost:${server.port} (provider=${activeProviderId()})`,

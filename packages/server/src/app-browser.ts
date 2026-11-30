@@ -24,7 +24,8 @@ export function setAppBrowserEndpoint(announce: AppBrowserAnnounce): AppBrowserE
   const port = Number(announce.cdpPort)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("cdpPort must be a valid TCP port")
   const renderer = announce.renderer === "cef" ? "cef" : "native"
-  endpoint = { cdpPort: port, cdpUrl: `http://127.0.0.1:${port}`, renderer, debuggable: renderer === "cef" && announce.debuggable !== false, announcedAt: Date.now() }
+  const targetId = typeof announce.targetId === "string" && /^[a-z0-9_-]{1,128}$/i.test(announce.targetId) ? announce.targetId : undefined
+  endpoint = { ...(targetId ? { targetId } : {}), cdpPort: port, cdpUrl: `http://127.0.0.1:${port}`, renderer, debuggable: renderer === "cef" && announce.debuggable !== false, announcedAt: Date.now() }
   notifyTierChange(previous)
   return endpoint
 }

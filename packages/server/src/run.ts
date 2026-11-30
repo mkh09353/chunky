@@ -27,6 +27,10 @@ import { asToolRunResult } from "./tools/result.ts"
 import { peekTaskReminders, consumeTaskReminders } from "./tasks.ts"
 import { streamWithCheckpointRecovery } from "./checkpoint-recovery.ts"
 import { loadAttachmentBase64, type AttachmentRef } from "./attachments.ts"
+import { activateRunOutput, outputRetryPrompt } from "./orchestration/run-output.ts"
+import { HarnessSessions } from "./orchestration/db.ts"
+import { beginUsageHold } from "./usage-holds.ts"
+import { parseUsageResetAt, usageLimitMessage } from "./usage-limit.ts"
 
 export type { Emit } from "./event-emitter.ts"
 
@@ -397,6 +401,7 @@ export async function runAgent(
     suppressCacheWarning?: boolean
     wakeProvenance?: DetachedWakeProvenance
     turnIndex?: number
+    outputId?: string
     onToolBoundary?: () => InterjectionBoundary | undefined
   },
 ): Promise<void> {
@@ -418,7 +423,14 @@ export async function runAgent(
   const repoLess = Store.repositoryScopeOf(sessionId) === "none"
   const workspace = Store.workspaceOf(sessionId)
   const resolvedWorkspace = runtimeWorkspace(workspace, repoLess ? "none" : "repository")
-  const agentsMd = repoLess ? null : await distilledAgentsMd(resolvedWorkspace, selection, sessionId)
+  const baseAgentsMd = repoLess ? null : await distilledAgentsMd(resolvedWorkspace, selection, sessionId)
+  // A persona-owned session carries the persona's identity, standing
+  // instructions, memory and owned areas into every runtime's prompt.
+  const { personaForSession, personaPromptBlock } = await import("./orchestration/personas.ts")
+  const persona = personaForSession(sessionId)
+  const agentsMd = persona
+    ? [baseAgentsMd, personaPromptBlock(persona, sessionId)].filter(Boolean).join("\n\n")
+    : baseAgentsMd
   const repoMemory = repoLess ? null : readRepoMemory(resolvedWorkspace, sessionId)
 
   // Preflight credentials: refresh an expiring OAuth token, or fail fast with a
@@ -427,7 +439,10 @@ export async function runAgent(
   try {
     await getProvider(selection.provider)?.ensureAuth?.()
   } catch (err) {
-    emit(providerAuthErrorEvent(selection.provider, err))
+    const limit = usageLimitMessage(err)
+    if (!limit || !await beginUsageHold(sessionId, selection, limit, abort?.signal)) {
+      emit(providerAuthErrorEvent(selection.provider, err))
+    }
     emit({ type: "session.status", sessionId, status: "idle" })
     return
   }
@@ -450,13 +465,24 @@ export async function runAgent(
   // agent factories; the workspace pins children to the session's repo.
   const threads = new ThreadManager(emit, sessionId, selection, undefined, undefined, resolvedWorkspace, abort)
   const cache: CacheContext | undefined = model ? { conversationId: sessionId, model } : undefined
+  let reportedLimit: string | undefined
+  const turnEmit: Emit = (event) => {
+    if (event.type === "error" && !event.threadId && event.code !== "provider-auth") {
+      const limit = usageLimitMessage(event.message)
+      if (limit) {
+        if (!reportedLimit || parseUsageResetAt(limit)) reportedLimit = limit
+        return
+      }
+    }
+    emit(event)
+  }
 
   // One turn = one full agent run (a model call + any tool loop). Both runtimes
   // reduce to this; goal mode just calls it repeatedly with continuation nudges.
   const runTurn = async (prompt: string, turnImages?: InputImage[]): Promise<void> => {
     const currentRuntime = providerRuntime(selection.provider)
     const previous = Store.latestLeadUsage(sessionId)
-    const agent = currentRuntime === "anthropic-sdk"
+    const agent = currentRuntime === "anthropic-sdk" || currentRuntime === "harness"
       ? undefined
       : getAgent(selection, resolvedWorkspace, agentsMd, sessionId, repoMemory)
     const config = {
@@ -481,14 +507,22 @@ export async function runAgent(
       Store.recentHistoryWithSeq(sessionId, 200),
       checkpointMissing,
     )
-    if (currentRuntime === "anthropic-sdk") {
+    if (currentRuntime === "harness") {
+      const { runHarnessTurn } = await import("./harness/run.ts")
+      await runHarnessTurn({
+        sessionId, selection, prompt, images: turnImages, workspace: repoLess ? null : resolvedWorkspace, emit: turnEmit, abort,
+        onSubmitted: () => consumeTaskReminders(sessionId, pendingReminder.ids),
+      })
+    } else if (currentRuntime === "anthropic-sdk") {
+      HarnessSessions.set(sessionId, "__last_runtime", "chunky")
       const { runAnthropicAgent } = await import("./anthropic-runner.ts")
       await runAnthropicAgent({
-        selection, threadId: sessionId, prompt: composedPrompt, repositoryLess: repoLess, images: turnImages, emit, cache, abort, workspace: resolvedWorkspace, agentsMd,
+        selection, threadId: sessionId, prompt: composedPrompt, repositoryLess: repoLess, images: turnImages, emit: turnEmit, cache, abort, workspace: resolvedWorkspace, agentsMd,
         usageContext: leadUsageContext,
         onSubmitted: () => consumeTaskReminders(sessionId, pendingReminder.ids),
       })
     } else {
+      HarnessSessions.set(sessionId, "__last_runtime", "chunky")
       const stream = await streamWithCheckpointRecovery(
         agent!,
         { messages: [{ role: "user", content: await userMessageContent(composedPrompt, turnImages) }] } as any,
@@ -498,7 +532,7 @@ export async function runAgent(
       await translateStream(
         onFirstStreamChunk(stream, () => consumeTaskReminders(sessionId, pendingReminder.ids)),
         undefined,
-        emit,
+        turnEmit,
         cache,
         options?.onToolBoundary,
         { ...leadUsageContext, selection },
@@ -506,7 +540,9 @@ export async function runAgent(
     }
   }
 
+  const closeOutput = options?.outputId ? activateRunOutput(sessionId, options.outputId) : undefined
   try {
+    let outputRetried = false
     let prompt = text
     let pendingInterjections: InterjectionBoundary = { prompts: [], texts: [], images: [] }
     let turnImages = images
@@ -516,7 +552,11 @@ export async function runAgent(
     // model calls goal_complete/goal_blocked, the run is interrupted, or the turn
     // budget is spent.
     while (true) {
-      try { await runTurn(prompt, turnImages) } catch (err) {
+      reportedLimit = undefined
+      try {
+        await runTurn(prompt, turnImages)
+        if (reportedLimit) throw new Error(reportedLimit)
+      } catch (err) {
         if ((err as Error)?.name === "InterjectionBoundary") {
           const boundary = JSON.parse((err as Error).message) as InterjectionBoundary
           pendingInterjections = mergeInterjectionBoundaries(pendingInterjections, boundary)
@@ -540,6 +580,13 @@ export async function runAgent(
 
       const step = decideGoalStep(Store.getGoal(sessionId), abort?.signal.aborted ?? false)
       if (step.kind === "stop") {
+        const retry = !outputRetried && !abort?.signal.aborted && outputRetryPrompt(options?.outputId)
+        if (retry) {
+          outputRetried = true
+          emit({ type: "message.user", text: "You must call submit_output before finishing.", from: "orchestrator" })
+          prompt = retry
+          continue
+        }
         emitGoalStop(sessionId, step.reason, emit)
         break
       }
@@ -562,9 +609,12 @@ export async function runAgent(
       pauseGoal(sessionId, emit, "⏸ Goal paused (interrupted). Use /goal resume to keep going.")
     } else {
       const message = (err as Error)?.message ?? String(err)
+      const thrownLimit = usageLimitMessage(err)
+      const limit = thrownLimit && parseUsageResetAt(thrownLimit) ? thrownLimit : reportedLimit ?? thrownLimit
+      if (limit && await beginUsageHold(sessionId, selection, limit, abort?.signal)) return
       // A provider-auth failure was already surfaced by the runner as its one
       // actionable bubble; a second generic bubble would only add noise.
-      if (!isReportedProviderAuthError(err)) emit({ type: "error", message })
+      if (!isReportedProviderAuthError(err)) emit({ type: "error", message: limit ?? message })
       // Usage/rate-limit failures are "resume later", not "something broke" —
       // the distinction sets the right expectation in the pause marker.
       pauseGoal(
@@ -576,6 +626,7 @@ export async function runAgent(
       )
     }
   } finally {
+    closeOutput?.()
     threads.dispose()
     emit({ type: "session.status", sessionId, status: "idle" })
   }

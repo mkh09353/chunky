@@ -369,6 +369,9 @@ function graphDb(): Database {
 
 export function anchorLatestCheckpoint(threadId: string, turnIndex: number): string | null {
   const db = graphDb()
+  // A session that only ever ran on an external harness (or a fresh install
+  // before any LangGraph turn) has no checkpoint tables yet: nothing to anchor.
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkpoints'").get()) return null
   const row = db.prepare("SELECT checkpoint_id FROM checkpoints WHERE thread_id = ? ORDER BY checkpoint_id DESC LIMIT 1").get(threadId) as { checkpoint_id: string } | null
   if (!row) return null
   retrySqliteTransaction(db, () => {

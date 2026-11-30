@@ -175,6 +175,59 @@ export async function findBinary(names: string[], extraDirs: string[] = []): Pro
   return null
 }
 
+/** Every existing candidate for `names`, in search order (deduplicated by real path). */
+export async function findBinaries(names: string[], extraDirs: string[] = []): Promise<string[]> {
+  const home = process.env.HOME ?? ""
+  const dirs = [
+    ...extraDirs,
+    ...(process.env.PATH ?? "").split(":"),
+    `${home}/.local/bin`, `${home}/.bun/bin`, `${home}/.npm-global/bin`, `${home}/.cargo/bin`,
+    "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
+  ].filter(Boolean)
+  const { existsSync, statSync, realpathSync } = await import("node:fs")
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const name of names) {
+    for (const dir of name.startsWith("/") ? [""] : dirs) {
+      const p = name.startsWith("/") ? name : `${dir}/${name}`
+      try {
+        if (!existsSync(p) || !statSync(p).isFile()) continue
+        const real = realpathSync(p)
+        if (seen.has(real)) continue
+        seen.add(real)
+        out.push(p)
+      } catch {}
+    }
+  }
+  return out
+}
+
+function semver(text: string | null | undefined): number[] | null {
+  const m = text?.match(/(\d+)\.(\d+)\.(\d+)/)
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
+}
+
+/** When several installs exist (e.g. a stale global npm copy shadowing a newer
+ *  Homebrew one), pick the highest `--version`; ties keep PATH order. */
+export async function findNewestBinary(names: string[], versionArgs = ["--version"]): Promise<{ path: string; version?: string } | null> {
+  const candidates = await findBinaries(names)
+  if (candidates.length <= 1) return candidates[0] ? { path: candidates[0] } : null
+  const probe = async (path: string) => {
+    const version = (await captureOutput(path, versionArgs, 8000))?.split("\n")[0]?.trim()
+    return { path, ...(version ? { version } : {}), v: semver(version) }
+  }
+  // PATH order wins unless the preferred install is PROVABLY older.
+  let best = await probe(candidates[0]!)
+  if (!best.v) return { path: best.path }
+  for (const path of candidates.slice(1)) {
+    const c = await probe(path)
+    if (!c.v) continue
+    const newer = c.v[0]! > best.v![0]! || (c.v[0] === best.v![0] && (c.v[1]! > best.v![1]! || (c.v[1] === best.v![1] && c.v[2]! > best.v![2]!)))
+    if (newer) best = c
+  }
+  return { path: best.path, ...(best.version ? { version: best.version } : {}) }
+}
+
 /** Run `bin args` and return trimmed stdout (null on failure/timeout). */
 export async function captureOutput(bin: string, args: string[], timeoutMs = 8000, env?: NodeJS.ProcessEnv): Promise<string | null> {
   return new Promise((resolve) => {

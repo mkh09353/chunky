@@ -194,6 +194,10 @@ export async function delegateTask(parentSessionId: string | null, req: Delegate
 }
 
 const watchers = new Map<string, Promise<OrchestrationTask | null>>()
+/** Tasks whose current run is being awaited inline by the parent (thread_send
+ *  wait:true): the parent receives the answer as the tool result, so the run's
+ *  completion must not ALSO be delivered as a report-back. */
+const inlineWaiters = new Set<string>()
 
 function attachCompletion(taskId: string, done: Promise<void>): void {
   const p = done.then(() => completeTask(taskId)).catch(() => completeTask(taskId))
@@ -224,7 +228,8 @@ function completeTask(taskId: string): OrchestrationTask | null {
   const finished = Tasks.finish(taskId, failure && !answer ? "failed" : "completed", result, failure)
   if (!finished) return null
   emitTask(finished)
-  notifyParent(finished)
+  if (inlineWaiters.delete(taskId)) Tasks.markDelivered(taskId)
+  else notifyParent(finished)
   return finished
 }
 
@@ -360,7 +365,8 @@ export async function sendToThread(
   senderSessionId: string | null,
   targetSessionId: string,
   message: string,
-): Promise<{ delivered: "now" | "queued"; done: Promise<void>; task?: OrchestrationTask }> {
+  options: { awaitingReply?: boolean } = {},
+): Promise<{ delivered: "now" | "queued"; done: Promise<void>; task?: OrchestrationTask; stopWaiting: () => void }> {
   if (!(await prepareSession(targetSessionId))) throw new Error(`unknown session "${targetSessionId}"`)
   const from = senderSessionId ? sessionLabel(senderSessionId, Store.titleOf(senderSessionId)) : "user"
   const envelope = senderSessionId
@@ -372,12 +378,14 @@ export async function sendToThread(
   const out = deliverToSession(targetSessionId, { prompt: `${note}${message}${envelope}`, shown: message, from })
   if (link && reopen) {
     Tasks.reopen(link.taskId)
+    if (options.awaitingReply) inlineWaiters.add(link.taskId)
     const reopened = Tasks.get(link.taskId)!
     emitTask(reopened)
     attachCompletion(link.taskId, out.done)
-    return { ...out, task: reopened }
+    // The caller gave up waiting: the run reports back normally when it ends.
+    return { ...out, task: reopened, stopWaiting: () => { inlineWaiters.delete(link.taskId) } }
   }
-  return out
+  return { ...out, stopWaiting: () => {} }
 }
 
 /** On boot, tasks left "running" by a previous process can no longer report. */

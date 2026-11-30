@@ -173,7 +173,7 @@ import { handleOrchestrationRoute, installOrchestrationNotifier, orchestrationFi
 import { reconcileOrphanedTasks } from "./orchestration/tasks.ts"
 import { startPersonaScheduler, stopPersonaScheduler } from "./orchestration/personas.ts"
 import { indexSession } from "./orchestration/search.ts"
-import { shutdownHarnesses } from "./harness/registry.ts"
+import { harnessDriverForProvider, harnessInfo, shutdownHarnesses } from "./harness/registry.ts"
 import { InterjectionBuffer, PromptQueue, formatInterjection } from "./prompt-queue.ts"
 import { cacheColdPayload, checkCacheCold, exceedsGuard } from "./cache-watch.ts"
 import { getFinder } from "./fff.ts"
@@ -1041,7 +1041,9 @@ const server = Bun.serve(withRequestLog(withCors({
     if (req.method === "GET" && pathname === "/api/providers") {
       const active = activeProviderId()
       return json({
-        providers: listProviders(new URL(req.url).searchParams.get("session")).map((p): ProviderListRow => {
+        providers: await Promise.all(listProviders(new URL(req.url).searchParams.get("session")).map(async (p): Promise<ProviderListRow> => {
+          const driver = p.runtime === "harness" ? harnessDriverForProvider(p.id) : undefined
+          const harness = driver ? await harnessInfo(driver) : undefined
           const auth = providerAuthInfo(p)
           return {
             id: p.id,
@@ -1051,8 +1053,9 @@ const server = Bun.serve(withRequestLog(withCors({
             ready: providerReady(p, auth),
             active: p.id === active,
             auth,
+            ...(harness ? { harness } : {}),
           }
-        }),
+        })),
       } satisfies ProvidersListResponse)
     }
 

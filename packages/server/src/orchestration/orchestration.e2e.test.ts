@@ -64,6 +64,9 @@ describe("multi-harness orchestration", () => {
     const ids = harnesses.map((h) => h.id)
     for (const id of ["claude-code", "codex", "cursor", "antigravity", "pi"]) expect(ids).toContain(id)
     expect(harnesses.find((h) => (h.id as string) === "fake")?.installed).toBe(true)
+    const { providers } = await api<{ providers: Array<{ id: string; harness?: { id: string } }> }>("/api/providers")
+    expect(providers.find((p) => p.id === "codex-cli")?.harness?.id).toBe("codex")
+    expect(providers.find((p) => p.id === "anthropic")?.harness).toBeUndefined()
   })
 
   test("MCP endpoint rejects the server token and browser origins", async () => {
@@ -158,5 +161,24 @@ describe("multi-harness orchestration", () => {
       const r = await api<{ tasks: any[] }>(`/api/sessions/${parent}/tasks`)
       return r.tasks[0]?.status === "completed" && String(r.tasks[0].result).includes("turn 2") ? r.tasks[0] : null
     })
+  })
+
+  test("thread_send with wait returns the reply inline and does not report back twice", async () => {
+    const { sessionId: parent } = await api<{ sessionId: string }>("/api/sessions", { method: "POST", body: JSON.stringify({}) })
+    await api(`/api/sessions/${parent}/messages`, { method: "POST", body: JSON.stringify({ text: `MCP delegate_task {"task":"draft","provider":"fake-harness"}\ngo` }) })
+    const first = await until(async () => {
+      const r = await api<{ tasks: any[] }>(`/api/sessions/${parent}/tasks`)
+      return r.tasks[0]?.status === "completed" ? r.tasks[0] : null
+    })
+    await until(async () => (await transcript(parent)).includes("echo(turn 2)"))
+    await api(`/api/sessions/${parent}/messages`, { method: "POST", body: JSON.stringify({ text: `MCP thread_send {"session_id":"${first.childSessionId}","message":"tighten it","wait":true}\nfollow up inline` }) })
+    const text = await until(async () => {
+      const t = await transcript(parent)
+      return t.includes("echo(turn 3)") && t.includes("Reply from") ? t : null
+    })
+    await Bun.sleep(600)
+    const after = await transcript(parent)
+    expect(after).not.toContain("echo(turn 4)")
+    expect(text.match(/user \(from task/g)?.length).toBe(1)
   })
 })

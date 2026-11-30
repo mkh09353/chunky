@@ -3,7 +3,17 @@
 import { execFile } from "node:child_process"
 import type { MessageEndReason, UsageDelta } from "@chunky/protocol"
 import type { ModelInfo } from "../../providers/models-catalog.ts"
-import { captureOutput, findBinary, JsonRpcError, JsonRpcProcess } from "../jsonrpc.ts"
+import { captureOutput, findNewestBinary, JsonRpcError, JsonRpcProcess } from "../jsonrpc.ts"
+
+let resolvedBinary: { path: string | undefined; value: Promise<string | null> } | undefined
+/** Newest installed codex, resolved once per PATH (CHUNKY_CODEX_PATH wins). */
+function codexBinary(): Promise<string | null> {
+  if (process.env.CHUNKY_CODEX_PATH) return Promise.resolve(process.env.CHUNKY_CODEX_PATH)
+  if (resolvedBinary?.path !== process.env.PATH) {
+    resolvedBinary = { path: process.env.PATH, value: findNewestBinary(["codex"]).then((r) => r?.path ?? null) }
+  }
+  return resolvedBinary!.value
+}
 import { stringifyOutput, TurnEmitter } from "../turn-emitter.ts"
 import type { HarnessDriver, HarnessTurnRequest, HarnessTurnResult } from "../types.ts"
 
@@ -327,7 +337,7 @@ function getServer(): Promise<CodexServer> {
 
   async function start(): Promise<CodexServer> {
     try {
-      const binary = await findBinary(["codex"])
+      const binary = await codexBinary()
       if (!binary) throw new Error("codex not found on PATH")
       if (connection !== opening) throw new Error("Codex app-server stopped")
       const rpc = new JsonRpcProcess({
@@ -380,7 +390,7 @@ export const codexDriver: HarnessDriver = {
   capabilities: { resume: true, images: true, orchestrationTools: true, interrupt: true, effort: true },
 
   async detect() {
-    const binary = await findBinary(["codex"])
+    const binary = await codexBinary()
     if (!binary) return { installed: false, auth: "missing", detail: "codex not found on PATH" }
     const [versionOutput, login] = await Promise.all([
       captureOutput(binary, ["--version"]),

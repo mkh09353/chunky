@@ -269,11 +269,14 @@ export const ORCHESTRATION_TOOLS: OrchestrationTool[] = [
     async handler(ctx, a) {
       const id = resolveSessionRef(a.session_id)
       if (id === ctx.sessionId) throw new Error("cannot send to yourself")
-      const out = await sendToThread(ctx.sessionId, id, a.message)
+      const out = await sendToThread(ctx.sessionId, id, a.message, { awaitingReply: a.wait === true })
       if (!a.wait) return `Delivered to ${id} (${out.delivered}).${out.task ? ` Task ${short(out.task.taskId)} re-opened; it will report back.` : ""}`
       const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), Math.min(a.timeout_ms ?? 120_000, 600_000)))
       const res = await Promise.race([out.done.then(() => "done" as const), timeout])
-      if (res === "timeout") return `Delivered to ${id}; still working after the wait.`
+      if (res === "timeout") {
+        out.stopWaiting()
+        return `Delivered to ${id}; still working after the wait.${out.task ? " It will report back with a <chunky_task_result> when done." : ""}`
+      }
       return `Reply from ${id}:\n\n${Store.lastAssistantText(id) ?? "(no answer)"}`
     },
   },

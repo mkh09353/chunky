@@ -9,6 +9,7 @@ import { captureOutput, findBinary } from "../jsonrpc.ts"
 import { stringifyOutput, TurnEmitter } from "../turn-emitter.ts"
 import type { HarnessDriver, HarnessTurnRequest } from "../types.ts"
 import { ensurePiExtension } from "./pi-extension.ts"
+import { piDialog } from "./hitl-translation.ts"
 
 const IDLE_MS = 15 * 60_000
 const MODEL_CACHE_MS = 10 * 60_000
@@ -38,6 +39,7 @@ type PiEvent = {
   isError?: boolean
   method?: string
   options?: string[]
+  title?: string
   notifyType?: string
   willRetry?: boolean
 }
@@ -100,6 +102,7 @@ class PiRpc {
   alive = true
   onEvent?: (event: PiEvent) => void
   onClose?: (error: Error) => void
+  onQuestion?: (event: PiEvent) => ReturnType<typeof piDialog>
   private nextId = 1
   private pending = new Map<string, Pending>()
   private stderr = ""
@@ -140,7 +143,7 @@ class PiRpc {
       if (event.success) pending?.resolve(event.data)
       else pending?.reject(new Error(event.error || "Pi RPC command failed"))
     } else if (event.type === "extension_ui_request") {
-      this.handleDialog(event)
+      void this.handleDialog(event).catch((error) => this.onClose?.(error))
       if (event.method === "notify" && event.notifyType === "error") {
         this.onEvent?.({ type: "extension_error", error: typeof event.message === "string" ? event.message : undefined })
       }
@@ -149,20 +152,9 @@ class PiRpc {
     }
   }
 
-  private handleDialog(event: PiEvent): void {
-    const response = { type: "extension_ui_response", id: event.id }
-    switch (event.method) {
-      case "confirm":
-        this.send({ ...response, confirmed: true })
-        break
-      case "select":
-        this.send(event.options?.length ? { ...response, value: event.options[0] } : { ...response, cancelled: true })
-        break
-      case "input":
-      case "editor":
-        this.send({ ...response, cancelled: true })
-        break
-    }
+  private async handleDialog(event: PiEvent): Promise<void> {
+    const reply = await (this.onQuestion?.(event) ?? piDialog(event))
+    if (this.alive && reply) this.send({ type: "extension_ui_response", id: event.id, ...reply })
   }
 
   send(data: Record<string, unknown>): void {
@@ -201,6 +193,7 @@ type LiveSession = {
   promptFile: string
   nativeId?: string
   idle?: ReturnType<typeof setTimeout>
+  steer?: (text: string) => Promise<boolean>
 }
 
 const sessions = new Map<string, LiveSession>()
@@ -284,6 +277,14 @@ async function prompt(session: LiveSession, req: HarnessTurnRequest, out: TurnEm
   let continuing = false
   let probe: ReturnType<typeof setTimeout> | undefined
   let checking = false
+  const end = new AbortController()
+  const signal = AbortSignal.any([end.signal, req.signal])
+  rpc.onQuestion = (event) => piDialog(event, req.ask, signal)
+  session.steer = async (text) => {
+    if (!active || signal.aborted) return false
+    await rpc.request("prompt", { message: text, streamingBehavior: "steer" })
+    return true
+  }
 
   // Pi 0.73 sends agent_end before restoring idle and before any automatic
   // retry or compaction. Wait for both the prompt acknowledgement and idle.
@@ -348,9 +349,12 @@ async function prompt(session: LiveSession, req: HarnessTurnRequest, out: TurnEm
     }, done.reject)
     await done.promise
   } finally {
+    end.abort()
     clearTimeout(probe)
     rpc.onClose = undefined
     rpc.onEvent = undefined
+    rpc.onQuestion = undefined
+    session.steer = undefined
   }
 }
 
@@ -426,7 +430,7 @@ export const piDriver: HarnessDriver = {
           session = undefined
         }
         if (session && (!session.rpc.alive || session.workspace !== req.workspace || session.mcpKey !== mcpKey
-          || (req.resumeId && session.nativeId !== req.resumeId))) {
+          || !req.resumeId || session.nativeId !== req.resumeId)) {
           dropSession(sessionId, session)
           session = undefined
         }
@@ -471,6 +475,9 @@ export const piDriver: HarnessDriver = {
     const nativeSessionId = session?.nativeId ?? req.resumeId
     const finalText = out.finish(interrupted ? "interrupted" : out.errored ? "error" : "complete")
     return { ...(nativeSessionId && existsSync(nativeSessionId) ? { nativeSessionId } : {}), finalText }
+  },
+  async steer(sessionId, text) {
+    return (await sessions.get(sessionId)?.steer?.(text)) ?? false
   },
   dispose(sessionId) {
     turns.delete(sessionId)

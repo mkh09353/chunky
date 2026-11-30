@@ -50,7 +50,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       assert.deepEqual(params.config, {
         "mcp_servers.chunky.url": "http://127.0.0.1:1234/mcp",
         "mcp_servers.chunky.http_headers": { Authorization: "Bearer test" },
-        "mcp_servers.chunky.tool_timeout_sec": 900,
+        "mcp_servers.chunky.tool_timeout_sec": 1830,
       });
       return reply({ thread: { id: "thread" } });
     case "thread/resume":

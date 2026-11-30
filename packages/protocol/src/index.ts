@@ -148,7 +148,7 @@ export interface ListeningPort {
   url: string | null  // server-suggested URL ("http://localhost:<port>/") when plausibly reachable, else null
 }
 export interface PromoteQueueRequest { delivery: "steer" | "interject" }
-export interface PromoteQueueResult { outcome: "promoted" | "already-running" | "not-found" }
+export interface PromoteQueueResult { outcome: "promoted" | "queued" | "already-running" | "not-found" }
 
 export type AgentEvent =
   | { type: "session.status"; sessionId: string; status: "idle" | "running" }
@@ -198,7 +198,7 @@ export type AgentEvent =
    * e.g. `fix tests (0f3a21c9)`) — clients render provenance instead of a
    * plain user bubble. */
   | { type: "message.user"; text: string; threadId?: string; from?: string; imageCount?: number }
-  | { type: "message.interjection"; sessionId: string; text: string; injected: boolean; imageCount?: number }
+  | { type: "message.interjection"; sessionId: string; text: string; injected: boolean; imageCount?: number; from?: string }
   | { type: "queue.changed"; sessionId: string; entries: QueueEntry[]; running: boolean }
   | { type: "message.start"; role: "assistant"; threadId?: string }
   | { type: "message.delta"; text: string; threadId?: string }
@@ -504,6 +504,7 @@ export interface SessionSummary {
   parentSessionId?: string
   taskId?: string
   taskStatus?: "running" | "completed" | "failed" | "cancelled"
+  hasPendingRequest?: boolean
   /** Pinned provider (e.g. `codex-cli`, `cursor`) when the session runs on one. */
   provider?: string
   model?: string

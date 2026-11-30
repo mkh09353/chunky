@@ -4,12 +4,11 @@
 // module cycle. index.ts installs its implementations at startup via
 // installSessionBus(); the tools import only this module.
 //
-// Delivery semantics (port of pi's control extension, minus "steer" — our
-// runtime can't inject into an in-flight LangGraph turn):
+// Delivery semantics:
 // - target idle    -> the message starts a turn immediately
 // - target running -> the message is queued and starts a turn when the current
 //                     one (including any goal continuations) finishes
-// Queued messages never abort in-flight work, unlike a user POST /messages.
+// Restart queues the message first, then aborts the in-flight turn.
 import type { AgentEvent } from "@chunky/protocol"
 
 export interface SessionBusImpl {
@@ -28,6 +27,7 @@ export interface SessionBusImpl {
   isRunning(sessionId: string): boolean
   /** Abort the session's in-flight run (if any). */
   interrupt?(sessionId: string): boolean
+  signal?(sessionId: string): AbortSignal | undefined
 }
 
 interface QueuedMessage {
@@ -39,6 +39,7 @@ interface QueuedMessage {
   shown: string | (() => string)
   /** Short human label of the sending session. */
   from: string
+  beforeStart?: () => void
   /** Resolves when the delivered message's run completes. */
   resolve: () => void
 }
@@ -73,6 +74,10 @@ export function sessionIsRunning(sessionId: string): boolean {
   return impl?.isRunning(sessionId) ?? false
 }
 
+export function sessionTurnSignal(sessionId: string): AbortSignal | undefined {
+  return impl?.signal?.(sessionId)
+}
+
 /** Abort a session's in-flight run and drop anything queued behind it. */
 export function interruptSession(sessionId: string): boolean {
   queues.get(sessionId)?.forEach((m) => m.resolve())
@@ -100,6 +105,7 @@ export function emitLiveToSession(sessionId: string, ev: AgentEvent): void {
 
 function startDelivery(sessionId: string, msg: QueuedMessage): void {
   const bus = impl!
+  msg.beforeStart?.()
   const prompt = typeof msg.prompt === "function" ? msg.prompt() : msg.prompt
   const shown = typeof msg.shown === "function" ? msg.shown() : msg.shown
   bus.emitUserMessage(sessionId, shown, msg.from)
@@ -122,7 +128,8 @@ function startDelivery(sessionId: string, msg: QueuedMessage): void {
  */
 export function deliverToSession(
   sessionId: string,
-  message: { prompt: string | (() => string); shown: string | (() => string); from: string },
+  message: Pick<QueuedMessage, "prompt" | "shown" | "from" | "beforeStart">,
+  restart = false,
 ): { delivered: "now" | "queued"; done: Promise<void> } {
   if (!impl) throw new Error("session bus not installed (server not fully started)")
 
@@ -135,8 +142,11 @@ export function deliverToSession(
   if (impl.isRunning(sessionId) || queuedCount(sessionId) > 0) {
     const q = queues.get(sessionId) ?? []
     if (q.length >= MAX_QUEUED) throw new Error(`session ${sessionId} already has ${MAX_QUEUED} queued messages`)
-    q.push(queued)
+    if (restart) q.unshift(queued)
+    else q.push(queued)
     queues.set(sessionId, q)
+    if (restart) impl.interrupt?.(sessionId)
+    if (!impl.isRunning(sessionId)) drainQueue(sessionId)
     return { delivered: "queued", done }
   }
 

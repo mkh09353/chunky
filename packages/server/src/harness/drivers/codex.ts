@@ -16,6 +16,8 @@ function codexBinary(): Promise<string | null> {
 }
 import { stringifyOutput, TurnEmitter } from "../turn-emitter.ts"
 import type { HarnessDriver, HarnessTurnRequest, HarnessTurnResult } from "../types.ts"
+import { codexElicitation, codexUserInput } from "./hitl-translation.ts"
+import { requestTimeoutMs } from "../../orchestration/hitl-timeout.ts"
 
 const RPC_TIMEOUT_MS = 30_000
 const INTERRUPT_TIMEOUT_MS = 10_000
@@ -146,6 +148,8 @@ type TurnListener = {
   notify(method: string, params: any): void
   fail(error: Error): void
   done: Promise<MessageEndReason>
+  ask(method: string, params: any): unknown
+  steer(text: string): Promise<boolean>
 }
 
 class CodexServer {
@@ -155,7 +159,10 @@ class CodexServer {
   private readonly turns = new Map<string, TurnListener>()
 
   constructor(readonly rpc: JsonRpcProcess) {
-    rpc.onRequest = respondToRequest
+    rpc.onRequest = (method, params) => {
+      const active = this.turns.get(params?.threadId)
+      return active ? active.ask(method, params) : respondToRequest(method, params)
+    }
     rpc.onNotification = (method, params) => {
       if (method === "thread/closed") this.threadClosed(params.threadId)
       this.turns.get(params?.threadId)?.notify(method, params)
@@ -183,7 +190,7 @@ class CodexServer {
     const config = req.mcp ? {
       "mcp_servers.chunky.url": req.mcp.url,
       "mcp_servers.chunky.http_headers": req.mcp.headers,
-      "mcp_servers.chunky.tool_timeout_sec": 900,
+      "mcp_servers.chunky.tool_timeout_sec": Math.ceil(requestTimeoutMs() / 1000) + 30,
     } : {}
     const params = { cwd: req.workspace, model, config, approvalPolicy: "never", sandbox: "danger-full-access" }
     if (!req.resumeId) {
@@ -266,7 +273,23 @@ class CodexServer {
       },
       fail,
       done,
+      ask(method, params) {
+        if (req.ask && (!params.turnId || !turnId || params.turnId === turnId)) {
+          if (method === "item/tool/requestUserInput") return codexUserInput(params.questions, req.ask, questionSignal)
+          if (method === "mcpServer/elicitation/request") return codexElicitation(params, req.ask, questionSignal)
+        }
+        return respondToRequest(method, params)
+      },
+      steer: async (text) => {
+        if (!turnId || req.signal.aborted) return false
+        await this.rpc.request("turn/steer", {
+          threadId, expectedTurnId: turnId, input: [{ type: "text", text, text_elements: [] }],
+        }, RPC_TIMEOUT_MS)
+        return true
+      },
     }
+    const end = new AbortController()
+    const questionSignal = AbortSignal.any([end.signal, req.signal])
     this.turns.set(threadId, listener)
     req.signal.addEventListener("abort", onAbort, { once: true })
     try {
@@ -289,11 +312,17 @@ class CodexServer {
       })
       return await done
     } finally {
+      end.abort()
       clearTimeout(interruptTimer)
       req.signal.removeEventListener("abort", onAbort)
       this.turns.delete(threadId)
       notifications.flushUsage()
     }
+  }
+
+  async steer(sessionId: string, text: string): Promise<boolean> {
+    const thread = this.sessions.get(sessionId)
+    return thread ? (await this.turns.get(thread)?.steer(text)) ?? false : false
   }
 
   async dispose(sessionId: string): Promise<void> {
@@ -445,6 +474,10 @@ export const codexDriver: HarnessDriver = {
 
   dispose(sessionId) {
     void connection?.server?.dispose(sessionId).catch(() => {})
+  },
+
+  async steer(sessionId, text) {
+    return (await connection?.server?.steer(sessionId, text)) ?? false
   },
 
   shutdown() {

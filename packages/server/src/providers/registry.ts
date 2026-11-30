@@ -142,6 +142,13 @@ export type ProviderDef = ProviderBase &
         runtime: "anthropic-sdk"
         buildModel?: never
       }
+    | {
+        /** An external agent harness (Claude Code, Codex CLI, Cursor, Antigravity, Pi)
+         *  owns the whole loop; see harness/. */
+        runtime: "harness"
+        harness: "claude-code" | "codex" | "cursor" | "antigravity" | "pi"
+        buildModel?: never
+      }
   )
 
 function requireEnv(name: string): string {
@@ -405,6 +412,9 @@ export function resolveModel(selection: AgentSelection = activeSelection(), sess
   ensureCustomProviders()
   const p = providers[selection.provider]
   if (!p) throw new Error(`unknown provider "${selection.provider}"`)
+  if (p.runtime === "harness") {
+    throw new Error(`provider "${selection.provider}" is an external agent harness (${p.harness}); run it as its own thread with delegate_task instead of a Chunky child thread`)
+  }
   if (p.runtime === "anthropic-sdk") {
     throw new Error(`provider "${selection.provider}" uses the ${p.runtime} agent runtime`)
   }
@@ -530,11 +540,13 @@ registerProvider(grokProvider)
 registerProvider(codexProvider)
 registerProvider(anthropicProvider)
 registerProvider(opencodeGoProvider)
+import { registerHarnessProviders } from "../harness/registry.ts"
+registerHarnessProviders(registerProvider)
 
 // Settings are deliberately consulted on first use, not while this module is
 // being evaluated. Tests (and embedders) commonly select CHUNKY_SETTINGS after
 // importing the registry, and settings are user-editable between requests.
-const BUILT_INS = new Set(["zen", "codex", "grok", "anthropic", "telnyx", "opencode-go"])
+const BUILT_INS = new Set(["zen", "codex", "grok", "anthropic", "telnyx", "opencode-go", "claude-code", "codex-cli", "cursor", "antigravity", "pi"])
 let loadedCustomSignature = ""
 function ensureCustomProviders(): void {
   const custom = loadSettings().customProviders ?? []

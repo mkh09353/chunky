@@ -26,6 +26,8 @@ export interface SessionBusImpl {
   dispatch(sessionId: string, text: string): Promise<void>
   /** Whether the session has an in-flight run right now. */
   isRunning(sessionId: string): boolean
+  /** Abort the session's in-flight run (if any). */
+  interrupt?(sessionId: string): boolean
 }
 
 interface QueuedMessage {
@@ -67,6 +69,13 @@ export function queuedCount(sessionId: string): number {
 /** Whether the session has an in-flight run (false when the bus isn't up). */
 export function sessionIsRunning(sessionId: string): boolean {
   return impl?.isRunning(sessionId) ?? false
+}
+
+/** Abort a session's in-flight run and drop anything queued behind it. */
+export function interruptSession(sessionId: string): boolean {
+  queues.get(sessionId)?.forEach((m) => m.resolve())
+  queues.delete(sessionId)
+  return impl?.interrupt?.(sessionId) ?? false
 }
 
 export async function prepareSession(sessionId: string): Promise<boolean> {

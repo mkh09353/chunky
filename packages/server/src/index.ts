@@ -168,6 +168,12 @@ import { availableWorkflowTargets } from "./workflow/router.ts"
 import { discoverSkills, loadSkill } from "./skills.ts"
 import { saveDisabledSkills, getSkillBinding as importedSkillBinding } from "./settings.ts"
 import { drainQueue, installSessionBus } from "./session-bus.ts"
+import { handleMcpRequest, setMcpBaseUrl } from "./orchestration/mcp-http.ts"
+import { handleOrchestrationRoute, installOrchestrationNotifier, orchestrationFields } from "./orchestration/routes.ts"
+import { reconcileOrphanedTasks } from "./orchestration/tasks.ts"
+import { startPersonaScheduler, stopPersonaScheduler } from "./orchestration/personas.ts"
+import { indexSession } from "./orchestration/search.ts"
+import { shutdownHarnesses } from "./harness/registry.ts"
 import { InterjectionBuffer, PromptQueue, formatInterjection } from "./prompt-queue.ts"
 import { cacheColdPayload, checkCacheCold, exceedsGuard } from "./cache-watch.ts"
 import { getFinder } from "./fff.ts"
@@ -402,7 +408,7 @@ const sessionGitLookup: SessionGitLookup = {
  *  delta, so it must never cost a subprocess per row. Absent fields are normal
  *  and mean "client renders flat". */
 function gitFieldsFor(session: SessionSummary): SessionSummary {
-  return { ...session, ...(session.repositoryScope === "none" ? {} : sessionGitFields(session.sessionId, session.workspace ?? "", sessionGitLookup)) }
+  return { ...session, ...(session.repositoryScope === "none" ? {} : sessionGitFields(session.sessionId, session.workspace ?? "", sessionGitLookup)), ...orchestrationFields(session.sessionId) }
 }
 
 /** The mobile shell intentionally contains only the public SessionSummary fields.
@@ -574,6 +580,7 @@ function startRun(
       }
       if (runDone.get(sessionId) === done) runDone.delete(sessionId)
       scheduleDream(sessionId)
+      try { indexSession(sessionId) } catch { /* search index is best effort */ }
       drainQueue(sessionId)
       queueBusy.delete(sessionId)
       const leftovers = drainInterjections(sessionId)
@@ -748,6 +755,12 @@ installSessionBus({
   isRunning(sessionId) {
     return running.has(sessionId)
   },
+  interrupt(sessionId) {
+    const ac = running.get(sessionId)
+    if (!ac) return false
+    ac.abort()
+    return true
+  },
 })
 
 // Background tasks must not inherit an ambient tool-call AsyncLocalStorage
@@ -912,6 +925,9 @@ const server = Bun.serve(withRequestLog(withCors({
     // its own (no application route is dispatched) and lets real webviews make
     // the subsequent authenticated request.
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(req) })
+    // Harness agents reach the orchestration MCP endpoint with per-session
+    // tokens (never the server token), checked inside the handler.
+    if (requestUrl.pathname === "/mcp") return handleMcpRequest(req)
     const token = getServerToken()
     if (req.headers.get("authorization") !== `Bearer ${token}` && requestUrl.searchParams.get("token") !== token) return json({ error: "unauthorized" }, 401, req)
 
@@ -924,6 +940,13 @@ const server = Bun.serve(withRequestLog(withCors({
       if (req.method === "POST") serverLeases.attach(body.token)
       else serverLeases.release(body.token)
       return json({ leases: serverLeases.size })
+    }
+
+    if (pathname.startsWith("/api/harnesses") || pathname.startsWith("/api/search") || pathname.startsWith("/api/tasks") ||
+        pathname.startsWith("/api/personas") || pathname.startsWith("/api/updates") ||
+        /^\/api\/sessions\/[^/]+\/(tasks|persona|transcript)$/.test(pathname)) {
+      const handled = await handleOrchestrationRoute(req, url, (body, status) => json(body, status, req))
+      if (handled) return handled
     }
 
     if (req.method === "GET" && pathname === ROUTES.updateStatus) {
@@ -2695,10 +2718,17 @@ const shutdown = () => {
   for (const controller of running.values()) controller.abort()
   relayUplink?.stop()
   relayUplink = undefined
+  stopPersonaScheduler()
+  shutdownHarnesses()
   server.stop(true)
 }
 process.once("SIGTERM", shutdown)
 process.once("SIGINT", shutdown)
+
+setMcpBaseUrl(`http://127.0.0.1:${server.port}`)
+installOrchestrationNotifier((sessionId) => notifyShellSessionChanged(sessionId))
+try { reconcileOrphanedTasks() } catch (err) { console.warn("[@chunky/server] task reconcile failed", err) }
+startPersonaScheduler()
 
 console.log(
   `[@chunky/server] listening on http://localhost:${server.port} (provider=${activeProviderId()})`,

@@ -1,9 +1,10 @@
 import type { AgentEvent } from "@chunky/protocol"
 
-export type ConversationRuntime = "anthropic-sdk" | "langgraph"
+export type ConversationRuntime = "anthropic-sdk" | "langgraph" | "harness"
 
 export function runtimeForProvider(runtime: string | undefined): ConversationRuntime | undefined {
   if (runtime === "anthropic-sdk") return "anthropic-sdk"
+  if (runtime === "harness") return "harness"
   if (runtime === "langchain" || runtime === "langgraph") return "langgraph"
   return undefined
 }

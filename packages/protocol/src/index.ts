@@ -3,6 +3,9 @@
 
 export const DEFAULT_PORT = 4599
 
+export * from "./orchestration.ts"
+import type { OrchestrationTask, PersonaUpdate, HarnessInfo } from "./orchestration.ts"
+
 /**
  * Events streamed from server -> client over SSE.
  * The `thread.*` events exist so the TUI can render nested threads later;
@@ -224,6 +227,13 @@ export type AgentEvent =
    *  OAuth session) that a client can resolve by re-running that provider's
    *  login flow; `provider` is the provider id to (re)authenticate. */
   | { type: "error"; message: string; threadId?: string; code?: "provider-auth"; provider?: string }
+  /** A delegated task this session started (or the task this session is
+   *  running for) changed state. Persisted so the transcript shows the card. */
+  | { type: "task.update"; sessionId: string; task: OrchestrationTask }
+  /** A persona posted a status update (live + persisted on the posting session). */
+  | { type: "persona.update"; update: PersonaUpdate }
+  /** Which harness/native session is running this session (live-only diagnostics). */
+  | { type: "harness.session"; sessionId: string; harness: string; nativeSessionId?: string; model?: string }
 
 /** Lifecycle of a session goal. `active` runs the continuation loop; `paused`
  *  stops it (turn budget hit, interrupted, or user-paused) but keeps the goal;
@@ -474,6 +484,14 @@ export interface SessionSummary {
   /** Server-archived cold session; only returned for `archived=1` requests
    *  (and the mobile shell list). Never present on a live row. */
   archived?: boolean
+  /** Session that delegated this one (orchestration task child). */
+  parentSessionId?: string
+  taskId?: string
+  taskStatus?: "running" | "completed" | "failed" | "cancelled"
+  /** Pinned provider (e.g. `codex-cli`, `cursor`) when the session runs on one. */
+  provider?: string
+  model?: string
+  personaId?: string
 }
 export interface ListSessionsResponse {
   sessions: SessionSummary[]
@@ -789,6 +807,8 @@ export interface ProviderListRow {
   ready: boolean
   active: boolean
   auth: ProviderAuthInfo
+  /** Set for providers that run an external agent harness instead of Chunky's loop. */
+  harness?: HarnessInfo
 }
 export interface ProvidersListResponse { providers: ProviderListRow[] }
 

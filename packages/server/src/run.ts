@@ -27,6 +27,7 @@ import { asToolRunResult } from "./tools/result.ts"
 import { peekTaskReminders, consumeTaskReminders } from "./tasks.ts"
 import { streamWithCheckpointRecovery } from "./checkpoint-recovery.ts"
 import { loadAttachmentBase64, type AttachmentRef } from "./attachments.ts"
+import { HarnessSessions } from "./orchestration/db.ts"
 
 export type { Emit } from "./event-emitter.ts"
 
@@ -418,7 +419,14 @@ export async function runAgent(
   const repoLess = Store.repositoryScopeOf(sessionId) === "none"
   const workspace = Store.workspaceOf(sessionId)
   const resolvedWorkspace = runtimeWorkspace(workspace, repoLess ? "none" : "repository")
-  const agentsMd = repoLess ? null : await distilledAgentsMd(resolvedWorkspace, selection, sessionId)
+  const baseAgentsMd = repoLess ? null : await distilledAgentsMd(resolvedWorkspace, selection, sessionId)
+  // A persona-owned session carries the persona's identity, standing
+  // instructions, memory and owned areas into every runtime's prompt.
+  const { personaForSession, personaPromptBlock } = await import("./orchestration/personas.ts")
+  const persona = personaForSession(sessionId)
+  const agentsMd = persona
+    ? [baseAgentsMd, personaPromptBlock(persona, sessionId)].filter(Boolean).join("\n\n")
+    : baseAgentsMd
   const repoMemory = repoLess ? null : readRepoMemory(resolvedWorkspace, sessionId)
 
   // Preflight credentials: refresh an expiring OAuth token, or fail fast with a
@@ -456,7 +464,7 @@ export async function runAgent(
   const runTurn = async (prompt: string, turnImages?: InputImage[]): Promise<void> => {
     const currentRuntime = providerRuntime(selection.provider)
     const previous = Store.latestLeadUsage(sessionId)
-    const agent = currentRuntime === "anthropic-sdk"
+    const agent = currentRuntime === "anthropic-sdk" || currentRuntime === "harness"
       ? undefined
       : getAgent(selection, resolvedWorkspace, agentsMd, sessionId, repoMemory)
     const config = {
@@ -481,7 +489,14 @@ export async function runAgent(
       Store.recentHistoryWithSeq(sessionId, 200),
       checkpointMissing,
     )
-    if (currentRuntime === "anthropic-sdk") {
+    if (currentRuntime === "harness") {
+      const { runHarnessTurn } = await import("./harness/run.ts")
+      await runHarnessTurn({
+        sessionId, selection, prompt, images: turnImages, workspace: repoLess ? null : resolvedWorkspace, emit, abort,
+        onSubmitted: () => consumeTaskReminders(sessionId, pendingReminder.ids),
+      })
+    } else if (currentRuntime === "anthropic-sdk") {
+      HarnessSessions.set(sessionId, "__last_runtime", "chunky")
       const { runAnthropicAgent } = await import("./anthropic-runner.ts")
       await runAnthropicAgent({
         selection, threadId: sessionId, prompt: composedPrompt, repositoryLess: repoLess, images: turnImages, emit, cache, abort, workspace: resolvedWorkspace, agentsMd,
@@ -489,6 +504,7 @@ export async function runAgent(
         onSubmitted: () => consumeTaskReminders(sessionId, pendingReminder.ids),
       })
     } else {
+      HarnessSessions.set(sessionId, "__last_runtime", "chunky")
       const stream = await streamWithCheckpointRecovery(
         agent!,
         { messages: [{ role: "user", content: await userMessageContent(composedPrompt, turnImages) }] } as any,

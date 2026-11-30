@@ -81,7 +81,7 @@ test("real ChatOpenAI transport sends Telnyx chat completions with its own crede
     requestBody = await request.json() as Record<string, unknown>
     return new Response('data: {"id":"test","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":null}]}\n\ndata: {"id":"test","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: {"id":"test","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
   }) as typeof fetch
-  if (telnyxProvider.runtime === "anthropic-sdk") throw new Error("Wrong runtime")
+  if (telnyxProvider.runtime === "anthropic-sdk" || telnyxProvider.runtime === "harness") throw new Error("Wrong runtime")
   const model = telnyxProvider.buildModel({ model: "org/codex-chat", effort: "high" }) as ChatOpenAICompletions
   const stream = await model.stream("hello", { tools: [{ type: "function", function: { name: "lookup", description: "Lookup", parameters: { type: "object", properties: {} } } }] })
   let content = ""

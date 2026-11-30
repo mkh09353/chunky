@@ -4,7 +4,7 @@
 import { tool } from "@langchain/core/tools"
 import { z } from "zod"
 import { sessionForThread } from "../thread-context.ts"
-import { ORCHESTRATION_TOOLS, type OrchestrationTool } from "./tools.ts"
+import { ORCHESTRATION_TOOLS, type OrchestrationTool } from "./tool-registry.ts"
 
 function callerSession(config: unknown): string | null {
   const threadId = (config as any)?.configurable?.thread_id as string | undefined

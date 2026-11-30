@@ -28,18 +28,8 @@ import { createPersona, heartbeat, messagePersona, personaForSession, postPerson
 const MEMORY_CAP = 8_000
 import { harnessInfos } from "../harness/registry.ts"
 
-export interface OrchestrationContext {
-  /** The calling session (null for anonymous/system callers). */
-  sessionId: string | null
-}
-
-export interface OrchestrationTool {
-  name: string
-  description: string
-  shape: Record<string, z.ZodTypeAny>
-  readOnly?: boolean
-  handler: (ctx: OrchestrationContext, args: any) => Promise<string>
-}
+import type { OrchestrationContext, OrchestrationTool } from "./tool-types.ts"
+export type { OrchestrationContext, OrchestrationTool } from "./tool-types.ts"
 
 function requireSession(ctx: OrchestrationContext): string {
   if (!ctx.sessionId) throw new Error("this tool needs a calling session")
@@ -80,7 +70,9 @@ const providerField = z.string().optional().describe(
 const modelField = z.string().optional().describe("Model id for that provider (see orchestrator_capabilities). Omit for the provider's default.")
 const effortField = z.string().optional().describe("Reasoning effort when supported: low | medium | high | xhigh | max.")
 
-export const ORCHESTRATION_TOOLS: OrchestrationTool[] = [
+/** The core orchestration tools. Feature tools live in features/*.ts and are
+ *  combined in tool-registry.ts. */
+export const CORE_TOOLS: OrchestrationTool[] = [
   {
     name: "orchestrator_capabilities",
     readOnly: true,
@@ -480,12 +472,6 @@ export const ORCHESTRATION_TOOLS: OrchestrationTool[] = [
     },
   },
 ]
-
-export const ORCHESTRATION_TOOL_NAMES = new Set(ORCHESTRATION_TOOLS.map((t) => t.name))
-
-export function orchestrationTool(name: string): OrchestrationTool | undefined {
-  return ORCHESTRATION_TOOLS.find((t) => t.name === name)
-}
 
 /** Guidance appended to harness system/developer prompts. */
 export function orchestrationGuide(sessionId: string): string {

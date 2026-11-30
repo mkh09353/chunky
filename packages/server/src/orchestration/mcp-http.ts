@@ -8,7 +8,7 @@
 // caller is, so a harness can only act as the thread it is running for.
 import { randomBytes } from "node:crypto"
 import { z } from "zod"
-import { ORCHESTRATION_TOOLS, orchestrationTool } from "./tools.ts"
+import { ORCHESTRATION_TOOLS, orchestrationTool } from "./tool-registry.ts"
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 

@@ -942,9 +942,10 @@ const server = Bun.serve(withRequestLog(withCors({
       return json({ leases: serverLeases.size })
     }
 
-    if (pathname.startsWith("/api/harnesses") || pathname.startsWith("/api/search") || pathname.startsWith("/api/tasks") ||
-        pathname.startsWith("/api/personas") || pathname.startsWith("/api/updates") ||
-        /^\/api\/sessions\/[^/]+\/(tasks|persona|transcript)$/.test(pathname)) {
+    // Orchestration + feature routes (harnesses, search, tasks, personas, and
+    // everything registered in orchestration/features/*). Each returns null for
+    // requests it doesn't own, so existing routes below are unaffected.
+    if (pathname.startsWith("/api/")) {
       const handled = await handleOrchestrationRoute(req, url, (body, status) => json(body, status, req))
       if (handled) return handled
     }

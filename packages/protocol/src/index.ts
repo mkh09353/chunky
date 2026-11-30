@@ -4,6 +4,16 @@
 export const DEFAULT_PORT = 4599
 
 export * from "./orchestration.ts"
+export * from "./features/hitl.ts"
+export * from "./features/mcp-surface.ts"
+export * from "./features/lifecycle.ts"
+export * from "./features/secrets.ts"
+export * from "./features/previews.ts"
+import type { HitlEvent } from "./features/hitl.ts"
+import type { McpSurfaceEvent } from "./features/mcp-surface.ts"
+import type { LifecycleEvent } from "./features/lifecycle.ts"
+import type { SecretsEvent } from "./features/secrets.ts"
+import type { PreviewsEvent } from "./features/previews.ts"
 import type { OrchestrationTask, PersonaUpdate, HarnessInfo } from "./orchestration.ts"
 
 /**
@@ -234,6 +244,12 @@ export type AgentEvent =
   | { type: "persona.update"; update: PersonaUpdate }
   /** Which harness/native session is running this session (live-only diagnostics). */
   | { type: "harness.session"; sessionId: string; harness: string; nativeSessionId?: string; model?: string }
+  // Feature-stream events (see ./features/*.ts).
+  | HitlEvent
+  | McpSurfaceEvent
+  | LifecycleEvent
+  | SecretsEvent
+  | PreviewsEvent
 
 /** Lifecycle of a session goal. `active` runs the continuation loop; `paused`
  *  stops it (turn budget hit, interrupted, or user-paused) but keeps the goal;

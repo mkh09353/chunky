@@ -81,7 +81,7 @@ import { review, reviewInputShape } from "./tools/review.ts"
 import { browserTools, open_app_browser } from "./tools/browser.ts"
 import { zooTools } from "./tools/zoo.ts"
 import { getFreshAccessToken, isMcpAuthorized } from "./mcp-auth.ts"
-import { ORCHESTRATION_TOOLS } from "./orchestration/tools.ts"
+import { ORCHESTRATION_TOOLS } from "./orchestration/tool-registry.ts"
 import { sessionForThread } from "./thread-context.ts"
 
 const SERVER_NAME = "chunky"

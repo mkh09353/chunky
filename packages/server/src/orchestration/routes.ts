@@ -10,6 +10,7 @@ import { readThread, searchThreads } from "./search.ts"
 import { cancelTask } from "./tasks.ts"
 import { createPersona, ensureHomeSession, heartbeat, messagePersona, updatePersona } from "./personas.ts"
 import { harnessInfos } from "../harness/registry.ts"
+import { FEATURE_ROUTES } from "./tool-registry.ts"
 
 let sessionChanged: (sessionId: string) => void = () => {}
 /** index.ts installs its shell-change fan-out so task/persona changes refresh sidebars. */
@@ -40,6 +41,10 @@ export async function handleOrchestrationRoute(req: Request, url: URL, json: Jso
   const { pathname } = url
   const R = ORCHESTRATION_ROUTES
   try {
+    for (const route of FEATURE_ROUTES) {
+      const handled = await route(req, url, json)
+      if (handled) return handled
+    }
     if (pathname === R.harnesses && req.method === "GET") {
       return json({ harnesses: await harnessInfos(url.searchParams.get("refresh") === "1") })
     }

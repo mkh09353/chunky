@@ -172,6 +172,9 @@ import { handleMcpRequest, setMcpBaseUrl } from "./orchestration/mcp-http.ts"
 import { handleOrchestrationRoute, installOrchestrationNotifier, orchestrationFields } from "./orchestration/routes.ts"
 import { reconcileOrphanedTasks } from "./orchestration/tasks.ts"
 import { startPersonaScheduler, stopPersonaScheduler } from "./orchestration/personas.ts"
+import { noteOrganizationEvent, noteThreadActivity, startSnoozeScheduler, stopSnoozeScheduler } from "./orchestration/thread-organization.ts"
+import { startScheduleScheduler, stopScheduleScheduler } from "./orchestration/scheduled-tasks.ts"
+import { handleScheduledWebhook } from "./orchestration/features/lifecycle.ts"
 import { indexSession } from "./orchestration/search.ts"
 import { harnessDriverForProvider, harnessInfo, shutdownHarnesses } from "./harness/registry.ts"
 import { InterjectionBuffer, PromptQueue, formatInterjection } from "./prompt-queue.ts"
@@ -245,7 +248,7 @@ const running = new Map<string, AbortController>()
 // The in-flight turn's completion promise, so a steer can abort the current turn
 // and WAIT for it to fully tear down before starting the superseding one — that
 // ordering (old idle → message.user → new running) keeps the stream flicker-free.
-const runDone = new Map<string, Promise<void>>()
+const runDone = new Map<string, Promise<boolean>>()
 const promptQueues = new Map<string, PromptQueue>()
 const interjections = new Map<string, InterjectionBuffer>()
 const queueBusy = new Set<string>()
@@ -365,6 +368,7 @@ const liveOnlyEvent = (ev: AgentEvent): boolean =>
 function emitTo(sessionId: string, ev: AgentEvent): void {
   const persist = ev.type !== "tool.progress" && ev.type !== "session.rewound" && ev.type !== "background.changed" && ev.type !== "ports.changed" && ev.type !== "context.compaction_failed"
   if (persist) coalescePersistedMessage(sessionId, ev)
+  noteOrganizationEvent(sessionId, ev)
   const set = live.get(sessionId)
   if (!set) return
   const legacyFrame = encoder.encode(sse(ev))
@@ -545,7 +549,7 @@ function startRun(
   images?: InputImage[],
   options?: { suppressCacheWarning?: boolean; wakeProvenance?: DetachedWakeProvenance; outputId?: string },
   turn?: number,
-): Promise<void> {
+): Promise<boolean> {
   const workspace = Store.workspaceOf(sessionId)
   if (workspace) {
     const key = memoryRepoKey(workspace)
@@ -554,8 +558,13 @@ function startRun(
   }
   const ac = new AbortController()
   running.set(sessionId, ac)
+  noteThreadActivity(sessionId, "activity")
   notifyShellSessionChanged(sessionId)
-  const done = runAgent(sessionId, text, (ev) => emitTo(sessionId, ev), images, ac, {
+  let failed = false
+  const done = runAgent(sessionId, text, (ev) => {
+    if (ev.type === "error" && !ev.threadId) failed = true
+    emitTo(sessionId, ev)
+  }, images, ac, {
     ...options,
     turnIndex: turn,
     onToolBoundary: (): InterjectionBoundary | undefined => {
@@ -567,15 +576,18 @@ function startRun(
       } : undefined
     },
   })
+    .then(() => !failed && !ac.signal.aborted)
     .catch((err) => {
       emitTo(sessionId, { type: "error", message: databaseErrorMessage(err) })
       emitTo(sessionId, { type: "session.status", sessionId, status: "idle" })
+      return false
     })
     .finally(() => {
       if (turn != null) Store.completeTurn(sessionId, turn, anchorLatestCheckpoint(sessionId, turn))
       if (turn === 1 || turn === 2) void autoTitleSession(sessionId, turn, (ev) => emitTo(sessionId, ev))
       if (running.get(sessionId) === ac) {
         running.delete(sessionId)
+        noteThreadActivity(sessionId, "finish")
         notifyShellSessionChanged(sessionId)
       }
       if (runDone.get(sessionId) === done) runDone.delete(sessionId)
@@ -884,7 +896,9 @@ function withRequestLog<T extends { fetch: (req: Request, ...args: any[]) => Res
     async fetch(req: Request, ...args: any[]): Promise<Response> {
       const started = performance.now()
       const response = await fetch(req, ...args)
-      console.log(`[http] ${req.method} ${new URL(req.url).pathname} ${response.status} ${(performance.now() - started).toFixed(1)}ms`)
+      const pathname = new URL(req.url).pathname
+      const loggedPath = pathname.startsWith("/hooks/") ? "/hooks/[redacted]" : pathname
+      console.log(`[http] ${req.method} ${loggedPath} ${response.status} ${(performance.now() - started).toFixed(1)}ms`)
       return response
     },
   } as T
@@ -928,6 +942,9 @@ const server = Bun.serve(withRequestLog(withCors({
     // Harness agents reach the orchestration MCP endpoint with per-session
     // tokens (never the server token), checked inside the handler.
     if (requestUrl.pathname === "/mcp") return handleMcpRequest(req)
+    if (requestUrl.pathname.startsWith("/hooks/")) {
+      return refuseWhileRetiring(req) ?? handleScheduledWebhook(req, requestUrl)
+    }
     const token = getServerToken()
     if (req.headers.get("authorization") !== `Bearer ${token}` && requestUrl.searchParams.get("token") !== token) return json({ error: "unauthorized" }, 401, req)
 
@@ -2723,6 +2740,8 @@ const shutdown = () => {
   relayUplink?.stop()
   relayUplink = undefined
   stopPersonaScheduler()
+  stopSnoozeScheduler()
+  stopScheduleScheduler()
   shutdownHarnesses()
   server.stop(true)
 }
@@ -2733,6 +2752,8 @@ setMcpBaseUrl(`http://127.0.0.1:${server.port}`)
 installOrchestrationNotifier((sessionId) => notifyShellSessionChanged(sessionId))
 try { reconcileOrphanedTasks() } catch (err) { console.warn("[@chunky/server] task reconcile failed", err) }
 startPersonaScheduler()
+startSnoozeScheduler()
+startScheduleScheduler(`http://127.0.0.1:${server.port}`, () => drain.draining)
 
 console.log(
   `[@chunky/server] listening on http://localhost:${server.port} (provider=${activeProviderId()})`,

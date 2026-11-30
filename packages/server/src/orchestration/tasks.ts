@@ -102,6 +102,7 @@ export interface DelegateRequest extends SelectionRequest {
 
 export interface DelegateResult {
   sessionId: string
+  succeeded: Promise<boolean>
   task?: OrchestrationTask
   workspace: string | null
   selection: AgentSelection
@@ -189,7 +190,7 @@ export async function delegateTask(parentSessionId: string | null, req: Delegate
       })
     : undefined
   const from = parentSessionId ? sessionLabel(parentSessionId, Store.titleOf(parentSessionId)) : "orchestrator"
-  const { done } = deliverWithOutput(childId, {
+  const { done, succeeded } = deliverWithOutput(childId, {
     prompt: childPrompt(parentSessionId ?? "", task, req.task), shown: req.task, from,
   }, req.outputSchema, task?.taskId)
   const started = task ? Tasks.get(task.taskId)! : undefined
@@ -197,7 +198,7 @@ export async function delegateTask(parentSessionId: string | null, req: Delegate
     emitTask(started)
     attachCompletion(started.taskId, done)
   }
-  return { sessionId: childId, ...(started ? { task: started } : {}), workspace, selection }
+  return { sessionId: childId, succeeded, ...(started ? { task: started } : {}), workspace, selection }
 }
 
 const watchers = new Map<string, Promise<OrchestrationTask | null>>()

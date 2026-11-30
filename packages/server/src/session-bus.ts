@@ -22,8 +22,8 @@ export interface SessionBusImpl {
   emitEvent(sessionId: string, ev: AgentEvent): void
   /** Emit only to current subscribers; never persist or replay this event. */
   emitLiveEvent(sessionId: string, ev: AgentEvent): void
-  /** Start an agent run on the session. Resolves when the run fully completes. */
-  dispatch(sessionId: string, text: string, outputId?: string): Promise<void>
+  /** Start a run and resolve after it settles. A false result indicates failure. */
+  dispatch(sessionId: string, text: string, outputId?: string): Promise<void | boolean>
   /** Whether the session has an in-flight run right now. */
   isRunning(sessionId: string): boolean
   /** Abort the session's in-flight run (if any). */
@@ -41,7 +41,7 @@ interface QueuedMessage {
   from: string
   outputId?: string
   /** Resolves when the delivered message's run completes. */
-  resolve: () => void
+  resolve: (succeeded: boolean) => void
 }
 
 let impl: SessionBusImpl | null = null
@@ -76,7 +76,7 @@ export function sessionIsRunning(sessionId: string): boolean {
 
 /** Abort a session's in-flight run and drop anything queued behind it. */
 export function interruptSession(sessionId: string): boolean {
-  queues.get(sessionId)?.forEach((m) => m.resolve())
+  queues.get(sessionId)?.forEach((m) => m.resolve(false))
   queues.delete(sessionId)
   return impl?.interrupt?.(sessionId) ?? false
 }
@@ -101,36 +101,37 @@ export function emitLiveToSession(sessionId: string, ev: AgentEvent): void {
 
 function startDelivery(sessionId: string, msg: QueuedMessage): void {
   const bus = impl!
-  const prompt = typeof msg.prompt === "function" ? msg.prompt() : msg.prompt
-  const shown = typeof msg.shown === "function" ? msg.shown() : msg.shown
-  bus.emitUserMessage(sessionId, shown, msg.from)
-  void bus
-    .dispatch(sessionId, prompt, msg.outputId)
-    .catch(() => {
-      // dispatch/run errors surface on the TARGET's stream; the sender only
-      // cares that the attempt finished.
-    })
-    .finally(() => {
-      msg.resolve()
+  void (async () => {
+    try {
+      const prompt = typeof msg.prompt === "function" ? msg.prompt() : msg.prompt
+      const shown = typeof msg.shown === "function" ? msg.shown() : msg.shown
+      bus.emitUserMessage(sessionId, shown, msg.from)
+      msg.resolve((await bus.dispatch(sessionId, prompt, msg.outputId)) !== false)
+    } catch {
+      msg.resolve(false)
+    } finally {
       drainQueue(sessionId)
-    })
+    }
+  })()
 }
 
 /**
  * Deliver a message to `sessionId`: immediately when idle, queued behind the
  * current run otherwise. Returns how it was delivered plus a promise that
  * resolves when the message's own run has completed (for wait_for_reply).
+ * The succeeded promise also distinguishes failed or dropped deliveries.
  */
 export function deliverToSession(
   sessionId: string,
   message: { prompt: string | (() => string); shown: string | (() => string); from: string; outputId?: string },
-): { delivered: "now" | "queued"; done: Promise<void> } {
+): { delivered: "now" | "queued"; done: Promise<void>; succeeded: Promise<boolean> } {
   if (!impl) throw new Error("session bus not installed (server not fully started)")
 
-  let resolve!: () => void
-  const done = new Promise<void>((r) => {
+  let resolve!: (succeeded: boolean) => void
+  const succeeded = new Promise<boolean>((r) => {
     resolve = r
   })
+  const done = succeeded.then(() => undefined)
   const queued: QueuedMessage = { ...message, resolve }
 
   if (impl.isRunning(sessionId) || queuedCount(sessionId) > 0) {
@@ -138,11 +139,11 @@ export function deliverToSession(
     if (q.length >= MAX_QUEUED) throw new Error(`session ${sessionId} already has ${MAX_QUEUED} queued messages`)
     q.push(queued)
     queues.set(sessionId, q)
-    return { delivered: "queued", done }
+    return { delivered: "queued", done, succeeded }
   }
 
   startDelivery(sessionId, queued)
-  return { delivered: "now", done }
+  return { delivered: "now", done, succeeded }
 }
 
 /** Called by index.ts whenever a session's run finishes: if messages are parked

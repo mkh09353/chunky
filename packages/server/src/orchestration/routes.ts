@@ -11,6 +11,7 @@ import { cancelTask } from "./tasks.ts"
 import { createPersona, ensureHomeSession, heartbeat, messagePersona, updatePersona } from "./personas.ts"
 import { harnessInfos } from "../harness/registry.ts"
 import { FEATURE_ROUTES } from "./tool-registry.ts"
+import { threadOrganization } from "./thread-organization.ts"
 
 let sessionChanged: (sessionId: string) => void = () => {}
 /** index.ts installs its shell-change fan-out so task/persona changes refresh sidebars. */
@@ -21,6 +22,7 @@ export function notifyOrchestrationChange(sessionId: string): void { try { sessi
 export function orchestrationFields(sessionId: string): Partial<SessionSummary> {
   const out: Partial<SessionSummary> = {}
   try {
+    Object.assign(out, threadOrganization(sessionId))
     const link = Tasks.forChild(sessionId)
     if (link) { out.parentSessionId = link.parentSessionId; out.taskId = link.taskId; out.taskStatus = link.status }
     const pinned = Store.pinnedSelectionOf(sessionId)

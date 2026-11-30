@@ -75,7 +75,8 @@ test("deferred harness tools discover and call hidden tools and update session s
     return t.includes("Harness note") && t.includes("echo(turn 1)") && t.includes('"inputSchema"') ? t : false
   })
   expect(text).toContain('"chunky_tool_search","chunky_tool_call"')
-  expect(text).toContain("unknown tool: notes")
+  // Unlisted tools stay callable by name (a harness may call one it found via search).
+  expect(text).toContain("No session notes.")
   expect(text).toContain("Todos updated (replace)")
   expect(text).toContain("Goal created")
   const { goal } = await api<{ goal: { status: string; objective: string } }>(`/api/sessions/${id}/goal`)

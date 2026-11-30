@@ -508,6 +508,12 @@ export interface SessionSummary {
   provider?: string
   model?: string
   personaId?: string
+  /** Thread organization. The boolean fields are present on lifecycle-capable servers. */
+  pinned?: boolean
+  settledAt?: number
+  snoozedUntil?: number
+  unread?: boolean
+  userArchived?: boolean
 }
 export interface ListSessionsResponse {
   sessions: SessionSummary[]

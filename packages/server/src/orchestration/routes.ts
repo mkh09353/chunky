@@ -12,6 +12,7 @@ import { createPersona, ensureHomeSession, heartbeat, messagePersona, updatePers
 import { harnessInfos } from "../harness/registry.ts"
 import { FEATURE_ROUTES } from "./tool-registry.ts"
 import { threadOrganization } from "./thread-organization.ts"
+import { hasPendingRequest } from "./hitl-requests.ts"
 
 let sessionChanged: (sessionId: string) => void = () => {}
 /** index.ts installs its shell-change fan-out so task/persona changes refresh sidebars. */
@@ -23,6 +24,7 @@ export function orchestrationFields(sessionId: string): Partial<SessionSummary> 
   const out: Partial<SessionSummary> = {}
   try {
     Object.assign(out, threadOrganization(sessionId))
+    if (hasPendingRequest(sessionId)) out.hasPendingRequest = true
     const link = Tasks.forChild(sessionId)
     if (link) { out.parentSessionId = link.parentSessionId; out.taskId = link.taskId; out.taskStatus = link.status }
     const pinned = Store.pinnedSelectionOf(sessionId)

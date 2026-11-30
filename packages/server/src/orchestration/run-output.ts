@@ -42,17 +42,18 @@ function instructions(schema: Record<string, unknown>): string {
 
 export function deliverWithOutput(
   sessionId: string,
-  message: { prompt: string; shown: string; from: string },
+  message: { prompt: string; shown: string; from: string; beforeStart?: () => void },
   schema?: Record<string, unknown>,
   taskId?: string,
+  restart = false,
 ) {
-  if (!schema) return { ...deliverToSession(sessionId, message), outputId: undefined }
+  if (!schema) return { ...deliverToSession(sessionId, message, restart), outputId: undefined }
   const outputId = randomUUID()
   RunOutputs.create(outputId, sessionId, schema, taskId)
   try {
     const result = deliverToSession(sessionId, {
       ...message, prompt: `${message.prompt}\n\n${instructions(schema)}`, outputId,
-    })
+    }, restart)
     const done = result.done.finally(() => RunOutputs.markMissing(outputId))
     return { ...result, done, outputId }
   } catch (err) {

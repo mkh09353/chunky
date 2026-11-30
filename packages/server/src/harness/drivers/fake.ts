@@ -8,6 +8,7 @@ import type { HarnessDriver } from "../types.ts"
 import { TurnEmitter } from "../turn-emitter.ts"
 
 const turns = new Map<string, number>()
+const steering = new Map<string, string[]>()
 
 async function mcpCall(url: string, headers: Record<string, string>, name: string | null, args: unknown): Promise<{ ok: boolean; text: string }> {
   const res = await fetch(url, {
@@ -30,9 +31,26 @@ export const fakeDriver: HarnessDriver = {
   capabilities: { resume: true, images: false, orchestrationTools: true, interrupt: true, effort: false },
   async detect() { return { installed: true, version: "test", auth: "ok" } },
   async listModels() { return [{ id: "echo", name: "Echo", reasoning: false }] },
+  async steer(sessionId, text) {
+    const messages = steering.get(sessionId)
+    if (!messages) return false
+    messages.push(text)
+    return true
+  },
   async runTurn(req) {
+    const messages: string[] = []
+    steering.set(req.sessionId, messages)
+    try {
+      return await runFakeTurn(req, messages)
+    } finally {
+      if (steering.get(req.sessionId) === messages) steering.delete(req.sessionId)
+    }
+  },
+}
+
+async function runFakeTurn(req: Parameters<HarnessDriver["runTurn"]>[0], steered: string[]) {
     const out = new TurnEmitter(req.emit)
-    const nativeId = req.resumeId ?? `fake-${req.sessionId}`
+    const nativeId = req.resumeId ?? `fake-${crypto.randomUUID()}`
     const n = (turns.get(nativeId) ?? 0) + 1
     turns.set(nativeId, n)
     const plain = req.prompt.split("\n").filter((l) => !l.trim().startsWith("MCP ")).join("\n")
@@ -46,6 +64,17 @@ export const fakeDriver: HarnessDriver = {
         results.push((await mcpCall(req.mcp.url, req.mcp.headers, null, {})).text)
         continue
       }
+      if (line.startsWith("ASK ") && req.ask) {
+        results.push(JSON.stringify(await req.ask(JSON.parse(line.slice(4)))))
+        continue
+      }
+      const questionId = /<chunky_child_question request_id="([^"]+)"/.exec(line)?.[1]
+      if (questionId && req.mcp) {
+        const answer = await mcpCall(req.mcp.url, req.mcp.headers, "pending_request", {
+          action: "respond", request_id: questionId, answers: { choice: ["parent test answer"] },
+        })
+        results.push(answer.text)
+      }
       const m = /^MCP (\S+) (.*)$/.exec(line.trim())
       if (!m || !req.mcp) continue
       const id = `fake-tool-${n}-${results.length}`
@@ -57,6 +86,7 @@ export const fakeDriver: HarnessDriver = {
       results.push(r.text)
     }
     if (after) await new Promise((r) => setTimeout(r, after))
+    if (req.signal.aborted) return { nativeSessionId: nativeId, finalText: out.finish("interrupted") }
     const last = req.prompt.trim().split("\n").filter((l) => !l.startsWith("MCP ")).at(-1) ?? ""
     out.text(`echo(turn ${n}): ${last.slice(0, 400)}`)
     if (results.length) out.text(`\n\ntool results:\n${results.join("\n---\n")}`)
@@ -66,8 +96,8 @@ export const fakeDriver: HarnessDriver = {
       const fields = req.prompt.match(/^(?:<output>.*<\/output>|<output_missing \/>)$/gm)
       if (fields?.length) out.text(`\n\n${fields.join("\n")}`)
     }
+    if (steered.length) out.text(`\n\nsteered: ${steered.join("\n")}`)
     if (req.systemAppend.includes("<persona")) out.text(`\n\n[persona active]`)
     out.usage({ inputTokens: req.prompt.length, outputTokens: 10 })
     return { nativeSessionId: nativeId, finalText: out.finish("complete") }
-  },
 }

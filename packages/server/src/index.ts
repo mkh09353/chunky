@@ -171,6 +171,9 @@ import { drainQueue, installSessionBus } from "./session-bus.ts"
 import { handleMcpRequest, setMcpBaseUrl } from "./orchestration/mcp-http.ts"
 import { handleOrchestrationRoute, installOrchestrationNotifier, orchestrationFields } from "./orchestration/routes.ts"
 import { reconcileOrphanedTasks } from "./orchestration/tasks.ts"
+import { reconcileOrphanedRequests } from "./orchestration/hitl-requests.ts"
+import { installHitlDelivery, mutateQueue, promoteQueuedPrompt, type HitlMessage } from "./orchestration/hitl-delivery.ts"
+import { steerHarness } from "./harness/run.ts"
 import { startPersonaScheduler, stopPersonaScheduler } from "./orchestration/personas.ts"
 import { noteOrganizationEvent, noteThreadActivity, startSnoozeScheduler, stopSnoozeScheduler } from "./orchestration/thread-organization.ts"
 import { startScheduleScheduler, stopScheduleScheduler } from "./orchestration/scheduled-tasks.ts"
@@ -245,6 +248,7 @@ type Subscriber = LegacySubscriber | V2Subscriber
 const live = new Map<string, Set<Subscriber>>()
 // AbortController for each session's in-flight turn, so /interrupt can cancel it.
 const running = new Map<string, AbortController>()
+const requestSignals = new Map<string, AbortSignal>()
 // The in-flight turn's completion promise, so a steer can abort the current turn
 // and WAIT for it to fully tear down before starting the superseding one — that
 // ordering (old idle → message.user → new running) keeps the stream flicker-free.
@@ -557,8 +561,10 @@ function startRun(
     if (timer) { clearTimeout(timer); dreamTimers.delete(key) }
   }
   const ac = new AbortController()
+  const requestLifetime = new AbortController()
   running.set(sessionId, ac)
   noteThreadActivity(sessionId, "activity")
+  requestSignals.set(sessionId, AbortSignal.any([ac.signal, requestLifetime.signal]))
   notifyShellSessionChanged(sessionId)
   let failed = false
   const done = runAgent(sessionId, text, (ev) => {
@@ -570,7 +576,7 @@ function startRun(
     onToolBoundary: (): InterjectionBoundary | undefined => {
       const notes = drainInterjections(sessionId)
       return notes.length ? {
-        prompts: notes.map((note) => formatInterjection(note.text)),
+        prompts: notes.map((note) => note.from ? note.prompt ?? note.text : formatInterjection(note.prompt ?? note.text)),
         texts: notes.map((note) => note.text),
         images: notes.map((note) => note.images),
       } : undefined
@@ -585,9 +591,11 @@ function startRun(
     .finally(() => {
       if (turn != null) Store.completeTurn(sessionId, turn, anchorLatestCheckpoint(sessionId, turn))
       if (turn === 1 || turn === 2) void autoTitleSession(sessionId, turn, (ev) => emitTo(sessionId, ev))
+      requestLifetime.abort()
       if (running.get(sessionId) === ac) {
         running.delete(sessionId)
         noteThreadActivity(sessionId, "finish")
+        requestSignals.delete(sessionId)
         notifyShellSessionChanged(sessionId)
       }
       if (runDone.get(sessionId) === done) runDone.delete(sessionId)
@@ -599,7 +607,7 @@ function startRun(
       if (leftovers.length) {
         const queue = promptQueues.get(sessionId) ?? new PromptQueue()
         for (const note of leftovers) {
-          try { queue.enqueue({ prompt: formatInterjection(note.text), shown: note.text, images: note.images, kind: "interject" }) }
+          try { queue.enqueue({ prompt: note.from ? note.prompt ?? note.text : formatInterjection(note.prompt ?? note.text), shown: note.text, from: note.from, images: note.images, kind: "interject" }) }
           catch { emitTo(sessionId, { type: "error", message: "interjection queue is full; message discarded" }); break }
         }
         promptQueues.set(sessionId, queue)
@@ -609,15 +617,7 @@ function startRun(
         if (next) {
           queueBusy.add(sessionId)
           emitTo(sessionId, { type: "queue.changed", sessionId, entries: promptQueues.get(sessionId)?.snapshot() ?? [], running: false })
-          const nextTurn = next.shown ? beginUserTurn(sessionId, next.shown) : undefined
-          if (next.shown || next.images?.length) {
-            emitTo(sessionId, {
-              type: "message.user",
-              text: next.shown,
-              ...(next.images?.length ? { imageCount: next.images.length } : {}),
-            })
-          }
-          void startRun(sessionId, next.prompt, next.images, undefined, nextTurn)
+          startQueuedPrompt(sessionId, next)
         } else {
           emitTo(sessionId, { type: "queue.changed", sessionId, entries: [], running: false })
         }
@@ -661,19 +661,8 @@ async function deliverMessage(
   delivery: "auto" | "queue" | "interject" | "steer",
   force: boolean,
 ): Promise<Response> {
-  if ((delivery === "interject" || delivery === "steer") && running.has(sessionId)) {
-    const buffer = interjections.get(sessionId) ?? new InterjectionBuffer()
-    const note = { id: randomUUID(), text: visibleText, images }
-    if (delivery === "steer") steerAtBoundary(buffer, note, () => detachThreadForSteer(sessionId))
-    else buffer.push(note)
-    interjections.set(sessionId, buffer)
-    emitTo(sessionId, {
-      type: "message.interjection",
-      sessionId,
-      text: visibleText,
-      injected: false,
-      ...(images?.length ? { imageCount: images.length } : {}),
-    })
+  if ((delivery === "interject" || delivery === "steer") &&
+      await trySteer(sessionId, { prompt: text, shown: visibleText, images }, delivery)) {
     return new Response(null, { status: 202, headers: corsHeaders(req) })
   }
 
@@ -709,6 +698,68 @@ async function deliverMessage(
   dispatchRun(sessionId, text, images, { suppressCacheWarning: force }, turn)
   return new Response(null, { status: 202, headers: corsHeaders(req) })
 }
+
+async function trySteer(sessionId: string, message: HitlMessage, delivery: "steer" | "interject") {
+  const done = runDone.get(sessionId)
+  if (!done || message.beforeStart) return null
+  const { prompt, shown, from, images } = message
+  if (harnessDriverForProvider(effectiveSessionSelection(sessionId).provider)) {
+    if (delivery !== "steer" || images?.length || !await steerHarness(sessionId, prompt).catch(() => false)) return null
+  } else {
+    const buffer = interjections.get(sessionId) ?? new InterjectionBuffer()
+    const note = { id: randomUUID(), text: shown, prompt, from, images }
+    if (delivery === "steer") steerAtBoundary(buffer, note, () => detachThreadForSteer(sessionId))
+    else buffer.push(note)
+    interjections.set(sessionId, buffer)
+  }
+  emitTo(sessionId, {
+    type: "message.interjection", sessionId, text: shown, from, injected: false,
+    ...(images?.length ? { imageCount: images.length } : {}),
+  })
+  return { done }
+}
+
+function startQueuedPrompt(sessionId: string, entry: HitlMessage): void {
+  entry.beforeStart?.()
+  const turn = entry.shown ? beginUserTurn(sessionId, entry.shown) : undefined
+  if (entry.shown || entry.images?.length) {
+    emitTo(sessionId, {
+      type: "message.user", text: entry.shown, from: entry.from,
+      ...(entry.images?.length ? { imageCount: entry.images.length } : {}),
+    })
+  }
+  const done = AsyncLocalStorageProviderSingleton.getInstance().run(undefined,
+    () => startRun(sessionId, entry.prompt, entry.images, undefined, turn))
+  void done.then(entry.done, entry.done)
+}
+
+function emitQueueChanged(sessionId: string): void {
+  emitTo(sessionId, {
+    type: "queue.changed", sessionId, entries: promptQueues.get(sessionId)?.snapshot() ?? [], running: running.has(sessionId),
+  })
+}
+
+installHitlDelivery({
+  // Runs now report success as a boolean; steering callers only need "settled".
+  steer: async (sessionId, message, delivery) => {
+    const steered = await trySteer(sessionId, message, delivery)
+    return steered && { done: steered.done.then(() => undefined) }
+  },
+  enqueue(sessionId, message) {
+    if (!running.has(sessionId)) {
+      startQueuedPrompt(sessionId, message)
+      return "now"
+    }
+    const queue = promptQueues.get(sessionId) ?? new PromptQueue()
+    queue.enqueue({ ...message, kind: "prompt" })
+    promptQueues.set(sessionId, queue)
+    emitQueueChanged(sessionId)
+    return "queued"
+  },
+  queue: (id) => promptQueues.get(id),
+  changed: emitQueueChanged,
+  start: startQueuedPrompt,
+})
 
 /** Record a visible root user turn before its transcript event so rewind can
  * remove that event and everything after it. Snapshot failure is intentional
@@ -749,6 +800,7 @@ installSessionBus({
   },
   emitEvent(sessionId, ev) {
     emitTo(sessionId, ev)
+    if (ev.type === "request.update") notifyShellSessionChanged(sessionId)
   },
   emitLiveEvent(sessionId, ev) {
     emitLiveTo(sessionId, ev)
@@ -766,6 +818,9 @@ installSessionBus({
   },
   isRunning(sessionId) {
     return running.has(sessionId)
+  },
+  signal(sessionId) {
+    return requestSignals.get(sessionId)
   },
   interrupt(sessionId) {
     const ac = running.get(sessionId)
@@ -2032,7 +2087,6 @@ const server = Bun.serve(withRequestLog(withCors({
       if (scope !== null && scope !== "none") return json({ error: "scope must be none" }, 400)
       if (scope === "none" && (repoId || url.searchParams.has("cwd"))) return json({ error: "scope=none cannot be combined with repo or cwd" }, 400)
       if (scope === "none" && archived) return json({ error: "scope=none cannot be combined with archived" }, 400)
-      if (scope === "none") return json({ sessions: Store.list(undefined, "none") })
       const repo = repoId ? repoById(repoId) : activeRepo()
       const cwd = url.searchParams.get("cwd")
       // A repository tab means "this repo AND its linked worktrees": a
@@ -2040,7 +2094,7 @@ const server = Bun.serve(withRequestLog(withCors({
       // exact-match list would drop it from every tab in the app. An explicit
       // `cwd` is a precise question and keeps the exact-match answer.
       const workspace = cwd ? canonicalWorkspace(cwd) : repo?.path
-      const rows = cwd || !workspace
+      const rows = scope === "none" ? Store.list(undefined, "none") : cwd || !workspace
         ? (archived ? Store.listArchived(workspace) : Store.list(workspace))
         : (archived ? Store.listArchivedByWorkspaces : Store.listByWorkspaces)(repoWorkspaceSet(workspace, (paths) => Store.worktreeWorkspacesUnder(paths)))
       const sessions = rows.map((session) => gitFieldsFor({
@@ -2119,11 +2173,9 @@ const server = Bun.serve(withRequestLog(withCors({
     if (queueRoute) {
       const [, sessionId, entryId, action] = queueRoute
       if (!Store.exists(sessionId)) return json({ error: "unknown session" }, 404)
-      const queue = promptQueues.get(sessionId)
       if (req.method === "DELETE" && !action) {
-        const removed = queue?.remove(entryId) != null
+        const removed = mutateQueue(sessionId, "cancel", entryId, {}) != null
         if (!removed) return json({ error: "unknown queue entry" }, 404)
-        emitTo(sessionId, { type: "queue.changed", sessionId, entries: queue!.snapshot(), running: running.has(sessionId) })
         return json({ removed: true })
       }
       if (req.method === "POST" && action === "promote") {
@@ -2133,15 +2185,7 @@ const server = Bun.serve(withRequestLog(withCors({
         // Do not claim an entry when a retiring server cannot resubmit it.
         const retiring = refuseWhileRetiring(req)
         if (retiring) return retiring
-        // take() is synchronous with the queue drainer's shift(): once this
-        // returns an entry, no drain can claim it; once drained, do nothing.
-        const claimed = queue?.take(entryId) ?? { outcome: "not-found" as const }
-        if (claimed.outcome !== "removed") {
-          return json({ outcome: claimed.outcome === "drained" ? "already-running" : "not-found" } satisfies PromoteQueueResult)
-        }
-        emitTo(sessionId, { type: "queue.changed", sessionId, entries: queue!.snapshot(), running: running.has(sessionId) })
-        await deliverMessage(req, sessionId, claimed.entry.prompt, claimed.entry.shown, claimed.entry.images, body.delivery, true)
-        return json({ outcome: "promoted" } satisfies PromoteQueueResult)
+        return json({ outcome: await promoteQueuedPrompt(sessionId, entryId, body.delivery) } satisfies PromoteQueueResult)
       }
       return new Response("not found", { status: 404, headers: corsHeaders(req) })
     }
@@ -2751,6 +2795,7 @@ process.once("SIGINT", shutdown)
 setMcpBaseUrl(`http://127.0.0.1:${server.port}`)
 installOrchestrationNotifier((sessionId) => notifyShellSessionChanged(sessionId))
 try { reconcileOrphanedTasks() } catch (err) { console.warn("[@chunky/server] task reconcile failed", err) }
+try { reconcileOrphanedRequests() } catch (err) { console.warn("[@chunky/server] request reconcile failed", err) }
 startPersonaScheduler()
 startSnoozeScheduler()
 startScheduleScheduler(`http://127.0.0.1:${server.port}`, () => drain.draining)

@@ -11,12 +11,26 @@ import { mcpAvailable, mcpServerConfig } from "../orchestration/mcp-http.ts"
 import { orchestrationGuide } from "../orchestration/tools.ts"
 import { personaForSession, personaPromptBlock } from "../orchestration/personas.ts"
 import { loadAttachmentBase64, type AttachmentRef } from "../attachments.ts"
-import { harnessDriver, harnessDriverForProvider } from "./registry.ts"
+import { HARNESS_DRIVERS, harnessDriver, harnessDriverForProvider } from "./registry.ts"
 import { Store } from "../store.ts"
 import { formatPortableHandoff } from "../portable-handoff.ts"
 import type { UsageDelta } from "@chunky/protocol"
+import { askRequest } from "../orchestration/hitl-requests.ts"
+import type { HarnessDriver } from "./types.ts"
 
 const LAST_RUNTIME_KEY = "__last_runtime"
+const FRESH_CONTEXT = "__fresh_context"
+const activeDrivers = new Map<string, { driver: HarnessDriver }>()
+
+export function freshHarnessContext(sessionId: string): void {
+  for (const driver of HARNESS_DRIVERS) driver.dispose?.(sessionId)
+  HarnessSessions.clear(sessionId)
+  HarnessSessions.set(sessionId, LAST_RUNTIME_KEY, FRESH_CONTEXT)
+}
+
+export function steerHarness(sessionId: string, text: string): Promise<boolean> {
+  return activeDrivers.get(sessionId)?.driver.steer?.(sessionId, text) ?? Promise.resolve(false)
+}
 
 export interface HarnessRunInput {
   sessionId: string
@@ -46,7 +60,7 @@ export async function runHarnessTurn(input: HarnessRunInput): Promise<string> {
   // handoff of the durable transcript so the conversation carries over.
   const lastRuntime = HarnessSessions.get(input.sessionId, LAST_RUNTIME_KEY)?.nativeId
   let prompt = input.prompt
-  if (!resumeId || (lastRuntime && lastRuntime !== driver.id)) {
+  if (lastRuntime !== FRESH_CONTEXT && (!resumeId || (lastRuntime && lastRuntime !== driver.id))) {
     const handoff = formatPortableHandoff(Store.recentHistoryWithSeq(input.sessionId, 200), input.prompt)
     if (handoff) prompt = `${handoff}\n\n${input.prompt}`
   }
@@ -72,9 +86,12 @@ export async function runHarnessTurn(input: HarnessRunInput): Promise<string> {
   // Claude Code defers MCP tools itself; other drivers get the smaller list.
   const exposure = driver.id === "claude-code" ? "full" : "deferred"
   HarnessSessions.set(input.sessionId, LAST_RUNTIME_KEY, driver.id)
+  const active = { driver }
+  activeDrivers.set(input.sessionId, active)
   try {
     return await runDriver()
   } finally {
+    if (activeDrivers.get(input.sessionId) === active) activeDrivers.delete(input.sessionId)
     Store.logUsage({
       sessionId: input.sessionId, role: "lead", provider: input.selection.provider,
       model: input.selection.model || `${driver.id}-default`, effort: input.selection.effort ?? null, ...usage,
@@ -93,6 +110,9 @@ export async function runHarnessTurn(input: HarnessRunInput): Promise<string> {
     mcp: mcpAvailable() ? mcpServerConfig(input.sessionId, driver!.id, exposure) : null,
     emit,
     signal: ac.signal,
+    ask: (request, signal, validate) => askRequest(
+      input.sessionId, request, signal ? AbortSignal.any([ac.signal, signal]) : ac.signal, validate,
+    ),
   })
   if (result.nativeSessionId) {
     HarnessSessions.set(input.sessionId, driver!.id, result.nativeSessionId, input.selection.model ?? null)

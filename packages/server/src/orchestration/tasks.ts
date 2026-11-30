@@ -24,6 +24,9 @@ import { repoById } from "../repos.ts"
 import { Personas, RunOutputs, Tasks } from "./db.ts"
 import { deliverWithOutput, validateOutputSchema } from "./run-output.ts"
 import type { Effort } from "../settings.ts"
+import { hitlDelivery } from "./hitl-delivery.ts"
+import { hasPendingRequest, waitForPendingRequest } from "./hitl-requests.ts"
+import { freshHarnessContext } from "../harness/run.ts"
 
 const RESULT_CAP = 12_000
 const MAX_RUNNING_PER_PARENT = Number(process.env.CHUNKY_MAX_RUNNING_TASKS) || 6
@@ -208,7 +211,8 @@ const watchers = new Map<string, Promise<OrchestrationTask | null>>()
 const inlineWaiters = new Set<string>()
 
 function attachCompletion(taskId: string, done: Promise<void>): void {
-  const p = done.then(() => completeTask(taskId)).catch(() => completeTask(taskId))
+  const complete = (): OrchestrationTask | null => watchers.get(taskId) === p ? completeTask(taskId) : Tasks.get(taskId)
+  const p = done.then(complete).catch(complete)
   watchers.set(taskId, p)
   void p.finally(() => { if (watchers.get(taskId) === p) watchers.delete(taskId) })
 }
@@ -356,26 +360,32 @@ export async function waitForTask(ref: string, timeoutMs: number): Promise<Orche
   if (!task) throw new Error(`unknown task "${ref}"`)
   if (task.status !== "running") return task
   const watcher = watchers.get(task.taskId)
-  const timeout = new Promise<null>((r) => setTimeout(() => r(null), Math.min(Math.max(timeoutMs, 0), MAX_WAIT_MS)))
-  if (watcher) await Promise.race([watcher, timeout])
-  else await Promise.race([waitIdle(task.childSessionId), timeout])
+  const stop = new AbortController()
+  const timeout = AbortSignal.timeout(Math.min(Math.max(timeoutMs, 0), MAX_WAIT_MS))
+  const signal = AbortSignal.any([stop.signal, timeout])
+  await Promise.race([watcher ?? waitIdle(task.childSessionId, signal), waitForPendingRequest(task.childSessionId, signal)])
+  stop.abort()
   return Tasks.get(task.taskId)!
 }
 
-async function waitIdle(sessionId: string): Promise<void> {
-  while (sessionIsRunning(sessionId)) await new Promise((r) => setTimeout(r, 500))
+async function waitIdle(sessionId: string, signal: AbortSignal): Promise<void> {
+  while (!signal.aborted && sessionIsRunning(sessionId)) await new Promise((r) => setTimeout(r, 500))
 }
 
-/** Wait for idle threads, or for their requested outputs to be submitted or marked missing. */
+/** Wait until threads are idle (or, with untilOutput, until their requested
+ *  outputs are submitted or marked missing), a blocking question appears, or the timeout. */
 export async function waitForThreads(sessionIds: string[], timeoutMs: number, untilOutput = false) {
   const deadline = Date.now() + Math.min(Math.max(timeoutMs, 0), MAX_WAIT_MS)
   const targets = sessionIds.map((sessionId) => ({ sessionId, outputId: RunOutputs.latest(sessionId)?.id }))
   const snapshots = () => targets.map(({ sessionId, outputId }) => ({
-    sessionId, running: sessionIsRunning(sessionId), output: outputId ? RunOutputs.get(outputId) : null,
+    sessionId, running: sessionIsRunning(sessionId), needsAnswer: hasPendingRequest(sessionId),
+    output: outputId ? RunOutputs.get(outputId) : null,
   }))
+  // Give a just-delivered message a moment to start its run.
   if (!untilOutput) await new Promise((r) => setTimeout(r, 250))
   let states = snapshots()
-  while (Date.now() < deadline && states.some((s) => untilOutput && s.output ? s.output.status === "pending" : s.running)) {
+  while (Date.now() < deadline && !states.some((s) => s.needsAnswer)
+    && states.some((s) => untilOutput && s.output ? s.output.status === "pending" : s.running)) {
     await new Promise((r) => setTimeout(r, Math.min(250, deadline - Date.now())))
     states = snapshots()
   }
@@ -388,8 +398,8 @@ export async function sendToThread(
   senderSessionId: string | null,
   targetSessionId: string,
   message: string,
-  options: { awaitingReply?: boolean; outputSchema?: Record<string, unknown> } = {},
-): Promise<{ delivered: "now" | "queued"; done: Promise<void>; outputId?: string; task?: OrchestrationTask; stopWaiting: () => void }> {
+  options: { awaitingReply?: boolean; outputSchema?: Record<string, unknown>; mode?: "auto" | "queue" | "steer" | "restart"; freshContext?: boolean } = {},
+): Promise<{ delivered: "now" | "queued" | "steered"; done: Promise<void>; outputId?: string; task?: OrchestrationTask; stopWaiting: () => void }> {
   if (options.outputSchema) validateOutputSchema(options.outputSchema)
   if (!(await prepareSession(targetSessionId))) throw new Error(`unknown session "${targetSessionId}"`)
   const from = senderSessionId ? sessionLabel(senderSessionId, Store.titleOf(senderSessionId)) : "user"
@@ -399,20 +409,30 @@ export async function sendToThread(
   const note = senderSessionId ? `[Chunky: the agent in thread "${senderSessionId}" sent this message, not the user.]\n\n` : ""
   const link = Tasks.forChild(targetSessionId)
   const reopen = link && senderSessionId === link.parentSessionId && link.status !== "running"
-  const out = deliverWithOutput(targetSessionId, {
-    prompt: `${note}${message}${envelope}`, shown: message, from,
-  }, options.outputSchema, reopen ? link.taskId : undefined)
-  if (link && reopen) {
+  const render = (text: string) => `${note}${text}${envelope}`
+  const beforeStart = options.freshContext ? () => freshHarnessContext(targetSessionId) : undefined
+  const delivery = { prompt: render(message), shown: message, from, render, beforeStart }
+  // A structured-output request needs its own run (it can't ride a steer or a
+  // merged queue entry), so it always goes through deliverWithOutput.
+  const structured = Boolean(options.outputSchema)
+  const steered = !structured && options.mode === "steer" ? await hitlDelivery().steer(targetSessionId, delivery, "steer") : null
+  let out: { delivered: "now" | "queued" | "steered"; done: Promise<void>; outputId?: string }
+  if (steered) out = { delivered: "steered" as const, done: steered.done }
+  else if (!structured && (options.mode === "queue" || options.mode === "steer")) {
+    const { promise, resolve } = Promise.withResolvers<void>()
+    out = { delivered: hitlDelivery().enqueue(targetSessionId, { ...delivery, done: resolve }), done: promise }
+  } else {
+    out = deliverWithOutput(targetSessionId, delivery, options.outputSchema, reopen ? link.taskId : undefined, options.mode === "restart")
+  }
+  if (!link || (!reopen && (options.mode !== "restart" || link.status !== "running"))) return { ...out, stopWaiting: () => {} }
+  if (reopen) {
     Tasks.reopen(link.taskId)
     if (!options.outputSchema) RunOutputs.detachTask(link.taskId)
-    if (options.awaitingReply) inlineWaiters.add(link.taskId)
-    const reopened = Tasks.get(link.taskId)!
-    emitTask(reopened)
-    attachCompletion(link.taskId, out.done)
-    // The caller gave up waiting: the run reports back normally when it ends.
-    return { ...out, task: reopened, stopWaiting: () => { inlineWaiters.delete(link.taskId) } }
+    emitTask(Tasks.get(link.taskId)!)
   }
-  return { ...out, stopWaiting: () => {} }
+  if (options.awaitingReply && senderSessionId === link.parentSessionId) inlineWaiters.add(link.taskId)
+  attachCompletion(link.taskId, out.done)
+  return { ...out, ...(reopen ? { task: Tasks.get(link.taskId)! } : {}), stopWaiting: () => { inlineWaiters.delete(link.taskId) } }
 }
 
 /** On boot, tasks left "running" by a previous process can no longer report. */

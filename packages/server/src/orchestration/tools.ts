@@ -25,6 +25,7 @@ import {
   waitForThreads,
 } from "./tasks.ts"
 import { createPersona, heartbeat, messagePersona, personaForSession, postPersonaUpdate, scheduleWake, updatePersona } from "./personas.ts"
+import { hasPendingRequest, waitForPendingRequest } from "./hitl-requests.ts"
 
 import { outputSchemaField } from "./run-output.ts"
 
@@ -39,7 +40,7 @@ function requireSession(ctx: OrchestrationContext): string {
   return ctx.sessionId
 }
 
-function resolveSessionRef(ref: string): string {
+export function resolveSessionRef(ref: string): string {
   const id = ref.trim()
   if (Store.exists(id)) return id
   // Prefix match across live sessions (agents abbreviate ids).
@@ -141,6 +142,7 @@ export const CORE_TOOLS: OrchestrationTool[] = [
       const head = `Started task ${out.task!.taskId} → session ${out.sessionId} on ${out.selection.provider}${out.selection.model ? `/${out.selection.model}` : ""}${out.workspace ? ` in ${out.workspace}` : ""}.`
       if (a.mode === "wait") {
         const done = await waitForTask(out.task!.taskId, a.timeout_ms ?? 120_000)
+        if (hasPendingRequest(out.sessionId)) return `${head}\nThe child is waiting for an answer. Use pending_request to read and respond to it, or ask the user.`
         if (done.status === "running") return `${head}\nStill running after the wait; you'll get a <chunky_task_result> when it finishes.`
         return [head, `Status: ${done.status}`, done.result ?? done.error ?? "(no output)", renderOutput(done.output, done.outputMissing)].filter(Boolean).join("\n\n")
       }
@@ -257,21 +259,32 @@ export const CORE_TOOLS: OrchestrationTool[] = [
   {
     name: "thread_send",
     description:
-      "Send a message into another thread (it arrives as a user message tagged with your session). Starts a turn if it's idle, else queues. Sending to your finished delegated child re-opens its task so it reports back again. Don't send into threads you didn't start unless asked.",
+      "Send a message into another thread tagged with your session. Auto delivers when idle or waits behind the turn. Queue adds it to the editable prompt queue. Steer injects into a running turn when supported, else queues. Restart interrupts and starts the message next. Sending to your finished delegated child re-opens its task.",
     shape: {
       session_id: z.string().describe("Target session id (prefix ok) or persona @handle."),
       message: z.string(),
       output_schema: outputSchemaField,
+      mode: z.enum(["auto", "queue", "steer", "restart"]).optional(),
+      fresh_context: z.boolean().optional().describe("Start the message in a fresh harness context, without a transcript handoff."),
       wait: z.boolean().optional().describe("Wait (up to timeout_ms) for the turn it triggers and return its answer."),
       timeout_ms: z.number().optional(),
     },
     async handler(ctx, a) {
       const id = resolveSessionRef(a.session_id)
       if (id === ctx.sessionId) throw new Error("cannot send to yourself")
-      const out = await sendToThread(ctx.sessionId, id, a.message, { awaitingReply: a.wait === true, outputSchema: a.output_schema })
+      const out = await sendToThread(ctx.sessionId, id, a.message, { awaitingReply: a.wait === true, outputSchema: a.output_schema, mode: a.mode, freshContext: a.fresh_context })
       if (!a.wait) return `Delivered to ${id} (${out.delivered}).${out.task ? ` Task ${short(out.task.taskId)} re-opened; it will report back.` : ""}`
-      const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), Math.min(a.timeout_ms ?? 120_000, 600_000)))
-      const res = await Promise.race([out.done.then(() => "done" as const), timeout])
+      const stop = new AbortController()
+      const timeout = AbortSignal.timeout(Math.min(Math.max(a.timeout_ms ?? 120_000, 0), 600_000))
+      const res = await Promise.race([
+        out.done.then(() => "done" as const),
+        waitForPendingRequest(id, AbortSignal.any([stop.signal, timeout])).then((pending) => pending ? "pending" as const : "timeout" as const),
+      ])
+      stop.abort()
+      if (res === "pending") {
+        out.stopWaiting()
+        return `Delivered to ${id}; the thread is waiting for an answer. Use pending_request for your direct child, or ask the user.`
+      }
       if (res === "timeout") {
         out.stopWaiting()
         return `Delivered to ${id}; still working after the wait.${out.task ? " It will report back with a <chunky_task_result> when done." : ""}`
@@ -292,7 +305,7 @@ export const CORE_TOOLS: OrchestrationTool[] = [
       const ids = (a.session_ids as string[]).map(resolveSessionRef)
       const states = await waitForThreads(ids, a.timeout_ms ?? 120_000, a.until_output)
       return states.map((s) => [
-        `## ${s.sessionId} · ${s.running ? "still running" : "idle"}`,
+        `## ${s.sessionId} · ${s.needsAnswer ? "waiting for an answer" : s.running ? "still running" : "idle"}`,
         renderOutput(s.output?.output, s.output?.status === "missing"),
         s.output?.status === "pending" ? "Structured output pending." : "",
         s.running ? "" : (Store.lastAssistantText(s.sessionId) ?? "(no answer)").slice(0, 4000),
@@ -494,7 +507,7 @@ export function orchestrationGuide(sessionId: string): string {
   const link = Tasks.forChild(sessionId)
   return [
     `<chunky_orchestration session_id="${sessionId}">`,
-    `Chunky runs threads on several harnesses (Claude Code, Codex, Cursor, Antigravity, Pi, Chunky). Its MCP tools: delegate_task (a sub-agent that reports back), task_* (track, cancel), thread_search/read/list/send (other threads), workspace_status (who works where), persona_* (persistent owner agents, @handles).`,
+    `Chunky runs threads on several harnesses (Claude Code, Codex, Cursor, Antigravity, Pi, Chunky). Its MCP tools: delegate_task (a sub-agent that reports back), task_* (track, cancel), thread_search/read/list/send (other threads), thread_queue (queued prompts), ask_user (wait for input), pending_request (answer a direct child's question), workspace_status (who works where), persona_* (persistent owner agents, @handles).`,
     link
       ? `You are the sub-agent for task ${link.taskId} (parent ${link.parentSessionId}). Do exactly that task; don't delegate further unless the brief says to. Your final message is delivered to the parent automatically, so make it the report: first line "STATUS: done | partial | blocked | failed", then what changed (files, branch), how you verified it, and what the parent must decide. Under 300 words, and claim nothing you didn't check. Message the parent mid-task (thread_send) only if you cannot proceed.`
       : [

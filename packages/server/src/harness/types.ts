@@ -2,7 +2,7 @@
 // system prompt, sandbox and session storage); Chunky owns the session, the
 // transcript, and orchestration. Each driver translates one turn of its native
 // protocol into Chunky AgentEvents.
-import type { HarnessCapabilities, HarnessId, HarnessInfo } from "@chunky/protocol"
+import type { HarnessCapabilities, HarnessId, HarnessInfo, PendingRequest, RequestAnswers } from "@chunky/protocol"
 import type { Emit } from "../event-emitter.ts"
 import type { AgentSelection } from "../providers/registry.ts"
 import type { ModelInfo } from "../providers/models-catalog.ts"
@@ -27,6 +27,11 @@ export interface HarnessTurnRequest {
   mcp: { url: string; token: string; headers: Record<string, string> } | null
   emit: Emit
   signal: AbortSignal
+  ask?: (
+    input: Pick<PendingRequest, "kind" | "title" | "questions">,
+    signal?: AbortSignal,
+    validate?: (answers: RequestAnswers) => void,
+  ) => Promise<Pick<PendingRequest, "status" | "answers">>
 }
 
 export interface HarnessTurnResult {
@@ -55,6 +60,7 @@ export interface HarnessDriver {
   detect(): Promise<HarnessDetection>
   listModels(): Promise<ModelInfo[]>
   runTurn(req: HarnessTurnRequest): Promise<HarnessTurnResult>
+  steer?(sessionId: string, text: string): Promise<boolean>
   /** Drop any long-lived process held for this session. */
   dispose?(sessionId: string): void
   /** Stop everything (server shutdown). */

@@ -13,6 +13,7 @@ import {
 import type { HarnessDriver, HarnessTurnRequest, HarnessTurnResult } from "../types.ts"
 import { captureOutput } from "../jsonrpc.ts"
 import { stringifyOutput, TurnEmitter } from "../turn-emitter.ts"
+import { claudeUserInput } from "./hitl-translation.ts"
 
 const MCP_NAME = "chunky"
 /** The Claude Code version the bundled SDK was built against. Newer CLIs read
@@ -40,15 +41,40 @@ const FALLBACK_MODELS = [
 
 type ImageMedia = "image/png" | "image/jpeg" | "image/gif" | "image/webp"
 
-async function* promptStream(text: string, images: HarnessTurnRequest["images"]): AsyncGenerator<SDKUserMessage> {
+function userMessage(text: string, images?: HarnessTurnRequest["images"]): SDKUserMessage {
   const content: any[] = []
   for (const img of images ?? []) {
     const media = (["image/png", "image/jpeg", "image/gif", "image/webp"].includes(img.mediaType) ? img.mediaType : "image/png") as ImageMedia
     content.push({ type: "image", source: { type: "base64", media_type: media, data: img.base64 } })
   }
   content.push({ type: "text", text })
-  yield { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "" } as SDKUserMessage
+  return { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "" } as SDKUserMessage
 }
+
+function openPrompt(req: HarnessTurnRequest) {
+  const messages: SDKUserMessage[] = [userMessage(req.prompt, req.images)]
+  let next = Promise.withResolvers<void>()
+  let closed = false
+  return {
+    async *stream() {
+      while (!closed) {
+        const message = messages.shift()
+        if (message) yield message
+        else await next.promise
+      }
+    },
+    steer(text: string) {
+      if (closed) return false
+      messages.push({ ...userMessage(text), client_composed: true })
+      next.resolve()
+      next = Promise.withResolvers<void>()
+      return true
+    },
+    close() { closed = true; next.resolve() },
+  }
+}
+
+const activePrompts = new Map<string, ReturnType<typeof openPrompt>>()
 
 export function claudeCodeOptions(req: HarnessTurnRequest, abortController: AbortController): Options {
   const executable = resolveClaudeExecutable()
@@ -66,6 +92,15 @@ export function claudeCodeOptions(req: HarnessTurnRequest, abortController: Abor
     settingSources: ["user", "project", "local"],
     permissionMode: "bypassPermissions",
     allowDangerouslySkipPermissions: true,
+    ...(req.ask ? {
+      canUseTool: async (name, input, { signal, toolUseID }) => {
+        if (name !== "AskUserQuestion") return { behavior: "allow", updatedInput: input, toolUseID }
+        const updatedInput = await claudeUserInput(input, req.ask!, signal)
+        return updatedInput
+          ? { behavior: "allow", updatedInput, toolUseID }
+          : { behavior: "deny", message: "No answer received." }
+      },
+    } : {}),
     includePartialMessages: true,
     persistSession: true,
     ...(req.mcp
@@ -80,7 +115,7 @@ export function claudeCodeOptions(req: HarnessTurnRequest, abortController: Abor
 }
 
 /** Translate the SDK message stream into Chunky events. Exported for tests. */
-export async function translateClaudeCode(messages: AsyncIterable<SDKMessage>, out: TurnEmitter): Promise<{ sessionId?: string; failed?: string }> {
+export async function translateClaudeCode(messages: AsyncIterable<SDKMessage>, out: TurnEmitter, finishInput?: () => void): Promise<{ sessionId?: string; failed?: string }> {
   let sessionId: string | undefined
   let failed: string | undefined
   // Partial stream state for the current assistant message.
@@ -143,6 +178,7 @@ export async function translateClaudeCode(messages: AsyncIterable<SDKMessage>, o
           })
         }
         if (m.subtype !== "success" || m.is_error) failed = (m.result || (m.errors ?? []).join("; ") || m.subtype) as string
+        finishInput?.()
         break
       }
     }
@@ -185,14 +221,21 @@ export const claudeCodeDriver: HarnessDriver = {
   async runTurn(req): Promise<HarnessTurnResult> {
     const out = new TurnEmitter(req.emit)
     const ac = new AbortController()
-    const onAbort = () => ac.abort()
+    const prompt = openPrompt(req)
+    const onAbort = () => { prompt.close(); ac.abort() }
+    if (req.signal.aborted) return { finalText: out.finish("interrupted") }
     req.signal.addEventListener("abort", onAbort, { once: true })
-    const q = query({ prompt: promptStream(req.prompt, req.images), options: claudeCodeOptions(req, ac) })
     try {
-      const { sessionId, failed } = await translateClaudeCode(q, out)
-      if (failed && !req.signal.aborted) out.error(`Claude Code: ${failed}`)
-      const finalText = out.finish(req.signal.aborted ? "interrupted" : failed ? "error" : "complete")
-      return { ...(sessionId ? { nativeSessionId: sessionId } : {}), finalText }
+      const q = query({ prompt: prompt.stream(), options: claudeCodeOptions(req, ac) })
+      activePrompts.set(req.sessionId, prompt)
+      try {
+        const { sessionId, failed } = await translateClaudeCode(q, out, prompt.close)
+        if (failed && !req.signal.aborted) out.error(`Claude Code: ${failed}`)
+        const finalText = out.finish(req.signal.aborted ? "interrupted" : failed ? "error" : "complete")
+        return { ...(sessionId ? { nativeSessionId: sessionId } : {}), finalText }
+      } finally {
+        try { q.close() } catch {}
+      }
     } catch (err) {
       if (req.signal.aborted) {
         const finalText = out.finish("interrupted")
@@ -201,8 +244,12 @@ export const claudeCodeDriver: HarnessDriver = {
       out.finish("error")
       throw err
     } finally {
+      prompt.close()
+      if (activePrompts.get(req.sessionId) === prompt) activePrompts.delete(req.sessionId)
       req.signal.removeEventListener("abort", onAbort)
-      try { q.close() } catch {}
     }
+  },
+  async steer(sessionId, text) {
+    return activePrompts.get(sessionId)?.steer(text) ?? false
   },
 }

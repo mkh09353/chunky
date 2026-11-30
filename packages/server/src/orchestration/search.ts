@@ -182,6 +182,10 @@ export function readThread(sessionId: string, running: boolean, options: ThreadR
     else if (ev.type === "tool.start" && options.includeTools) { flush(); lines.push(`tool ${ev.name} ${JSON.stringify(ev.input ?? {}).slice(0, 300)}`) }
     else if (ev.type === "tool.end" && options.includeTools) lines.push(`  → ${ev.ok ? "ok" : "error"}: ${String(ev.output ?? "").slice(0, 400)}`)
     else if (ev.type === "task.update") lines.push(`[task ${ev.task.taskId.slice(0, 8)} ${ev.task.status}: ${ev.task.title}]`)
+    else if (event.type === "request.update") {
+      flush()
+      lines.push(`[request ${event.request.id} ${event.request.status}]`)
+    }
     else if (ev.type === "error") lines.push(`[error: ${ev.message}]`)
   }
   flush()

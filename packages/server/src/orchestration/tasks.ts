@@ -99,6 +99,9 @@ export interface DelegateRequest extends SelectionRequest {
   /** Workspace path or registered repo id. Defaults to the parent's workspace. */
   workspace?: string
   isolation?: "shared" | "worktree"
+  /** The caller blocks for the result (delegate_task mode:"wait"): when it
+   *  arrives inline, don't also deliver it as a report-back turn. */
+  awaitInline?: boolean
   /** Whether the child is linked as a task that reports back (default true). */
   link?: boolean
   outputSchema?: Record<string, unknown>
@@ -194,6 +197,7 @@ export async function delegateTask(parentSessionId: string | null, req: Delegate
       })
     : undefined
   const from = parentSessionId ? sessionLabel(parentSessionId, Store.titleOf(parentSessionId)) : "orchestrator"
+  if (task && req.awaitInline) inlineWaiters.add(task.taskId)
   const { done, succeeded } = deliverWithOutput(childId, {
     prompt: childPrompt(parentSessionId ?? "", task, req.task), shown: req.task, from,
   }, req.outputSchema, task?.taskId)
@@ -210,6 +214,8 @@ const watchers = new Map<string, Promise<OrchestrationTask | null>>()
  *  wait:true): the parent receives the answer as the tool result, so the run's
  *  completion must not ALSO be delivered as a report-back. */
 const inlineWaiters = new Set<string>()
+/** The inline waiter gave up (timeout / pending question): report back normally. */
+export function stopInlineWait(taskId: string): void { inlineWaiters.delete(taskId) }
 
 function attachCompletion(taskId: string, done: Promise<void>): void {
   const complete = (): OrchestrationTask | null => watchers.get(taskId) === p ? completeTask(taskId) : Tasks.get(taskId)

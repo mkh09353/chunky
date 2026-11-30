@@ -181,4 +181,18 @@ describe("multi-harness orchestration", () => {
     expect(after).not.toContain("echo(turn 4)")
     expect(text.match(/user \(from task/g)?.length).toBe(1)
   })
+  test("delegate_task mode:wait returns inline and does not also report back", async () => {
+    const { sessionId: parent } = await api<{ sessionId: string }>("/api/sessions", { method: "POST", body: JSON.stringify({}) })
+    await api(`/api/sessions/${parent}/messages`, { method: "POST", body: JSON.stringify({ text: `MCP delegate_task {"task":"quick sum","provider":"fake-harness","mode":"wait"}\nwait for it` }) })
+    await until(async () => {
+      const r = await api<{ tasks: any[] }>(`/api/sessions/${parent}/tasks`)
+      return r.tasks[0]?.status === "completed" && r.tasks[0].delivered ? r.tasks[0] : null
+    })
+    await until(async () => (await transcript(parent)).includes("echo(turn 1)"))
+    await Bun.sleep(800)
+    const text = await transcript(parent)
+    expect(text).toContain("Status: completed")
+    expect(text).not.toContain("user (from task")
+    expect(text).not.toContain("echo(turn 2)")
+  })
 })

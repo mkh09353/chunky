@@ -16,6 +16,7 @@ import { Personas, RunOutputs, Tasks } from "./db.ts"
 import { readThread, searchThreads } from "./search.ts"
 import {
   cancelTask,
+  stopInlineWait,
   delegateTask,
   resolveRepoPath,
   renderOutput,
@@ -138,10 +139,12 @@ export const CORE_TOOLS: OrchestrationTool[] = [
       const out = await delegateTask(parent, {
         task: a.task, title: a.title, provider: a.provider, model: a.model, effort: a.effort, persona: a.persona,
         outputSchema: a.output_schema, role: a.role, workspace: resolveRepoPath(a.workspace), isolation: a.isolation,
+        awaitInline: a.mode === "wait",
       })
       const head = `Started task ${out.task!.taskId} → session ${out.sessionId} on ${out.selection.provider}${out.selection.model ? `/${out.selection.model}` : ""}${out.workspace ? ` in ${out.workspace}` : ""}.`
       if (a.mode === "wait") {
         const done = await waitForTask(out.task!.taskId, a.timeout_ms ?? 120_000)
+        if (hasPendingRequest(out.sessionId) || done.status === "running") stopInlineWait(out.task!.taskId)
         if (hasPendingRequest(out.sessionId)) return `${head}\nThe child is waiting for an answer. Use pending_request to read and respond to it, or ask the user.`
         if (done.status === "running") return `${head}\nStill running after the wait; you'll get a <chunky_task_result> when it finishes.`
         return [head, `Status: ${done.status}`, done.result ?? done.error ?? "(no output)", renderOutput(done.output, done.outputMissing)].filter(Boolean).join("\n\n")

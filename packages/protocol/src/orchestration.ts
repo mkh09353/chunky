@@ -70,6 +70,9 @@ export interface OrchestrationTask {
   status: OrchestrationTaskStatus
   /** Final assistant message of the child's run (truncated). */
   result?: string
+  outputSchema?: Record<string, unknown>
+  output?: unknown
+  outputMissing?: boolean
   error?: string
   createdAt: number
   completedAt?: number

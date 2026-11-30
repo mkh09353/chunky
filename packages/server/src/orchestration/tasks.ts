@@ -21,7 +21,8 @@ import {
 import { sessionLabel } from "../tools/sessions.ts"
 import { createForkWorktree } from "../worktree-fork.ts"
 import { repoById } from "../repos.ts"
-import { Personas, Tasks } from "./db.ts"
+import { Personas, RunOutputs, Tasks } from "./db.ts"
+import { deliverWithOutput, validateOutputSchema } from "./run-output.ts"
 import type { Effort } from "../settings.ts"
 
 const RESULT_CAP = 12_000
@@ -96,6 +97,7 @@ export interface DelegateRequest extends SelectionRequest {
   isolation?: "shared" | "worktree"
   /** Whether the child is linked as a task that reports back (default true). */
   link?: boolean
+  outputSchema?: Record<string, unknown>
 }
 
 export interface DelegateResult {
@@ -139,6 +141,7 @@ function emitTask(task: OrchestrationTask): void {
 export async function delegateTask(parentSessionId: string | null, req: DelegateRequest): Promise<DelegateResult> {
   if (!busInstalled()) throw new Error("server not ready: session bus is not installed")
   if (!req.task?.trim()) throw new Error("task is required")
+  if (req.outputSchema) validateOutputSchema(req.outputSchema)
   const persona = req.persona ? Personas.resolve(req.persona) : null
   if (req.persona && !persona) throw new Error(`unknown persona "${req.persona}"`)
   if (persona && !persona.enabled) throw new Error(`@${persona.handle} is disabled`)
@@ -185,12 +188,16 @@ export async function delegateTask(parentSessionId: string | null, req: Delegate
         ...(persona ? { personaId: persona.id } : {}),
       })
     : undefined
-  if (task) emitTask(task)
-
   const from = parentSessionId ? sessionLabel(parentSessionId, Store.titleOf(parentSessionId)) : "orchestrator"
-  const { done } = deliverToSession(childId, { prompt: childPrompt(parentSessionId ?? "", task, req.task), shown: req.task, from })
-  if (task) attachCompletion(task.taskId, done)
-  return { sessionId: childId, ...(task ? { task } : {}), workspace, selection }
+  const { done } = deliverWithOutput(childId, {
+    prompt: childPrompt(parentSessionId ?? "", task, req.task), shown: req.task, from,
+  }, req.outputSchema, task?.taskId)
+  const started = task ? Tasks.get(task.taskId)! : undefined
+  if (started) {
+    emitTask(started)
+    attachCompletion(started.taskId, done)
+  }
+  return { sessionId: childId, ...(started ? { task: started } : {}), workspace, selection }
 }
 
 const watchers = new Map<string, Promise<OrchestrationTask | null>>()
@@ -236,7 +243,12 @@ function completeTask(taskId: string): OrchestrationTask | null {
 /** Neutralize anything in child-controlled text that could close our wrapper
  *  tags and smuggle a fake turn (a child may have read hostile content). */
 export function escapeResultText(text: string): string {
-  return text.replace(/<\/?(chunky_task_result|result|title|error|task_results)\b/gi, (m) => m.replace("<", "&lt;"))
+  return text.replace(/<\/?(chunky_task_result|result|title|error|task_results|output|output_missing)\b/gi, (m) => m.replace("<", "&lt;"))
+}
+
+export function renderOutput(output: unknown, missing = false): string {
+  if (output !== undefined) return `<output>${JSON.stringify(output).replace(/</g, "\\u003c")}</output>`
+  return missing ? "<output_missing />" : ""
 }
 
 function renderResult(task: OrchestrationTask): string {
@@ -248,6 +260,7 @@ function renderResult(task: OrchestrationTask): string {
     `<result>`,
     escapeResultText(task.result ?? "(the child produced no final message)"),
     `</result>`,
+    renderOutput(task.output, task.outputMissing),
     `</chunky_task_result>`,
   ].filter(Boolean).join("\n")
 }
@@ -321,6 +334,8 @@ export async function cancelTask(ref: string, reason?: string): Promise<Orchestr
   const task = Tasks.resolve(ref)
   if (!task) throw new Error(`unknown task "${ref}"`)
   if (task.status !== "running") return task
+  const output = RunOutputs.forTask(task.taskId)
+  if (output) RunOutputs.markMissing(output.id)
   const finished = Tasks.finish(task.taskId, "cancelled", Store.lastAssistantText(task.childSessionId), reason ?? "cancelled")!
   interruptSession(task.childSessionId)
   emitTask(finished)
@@ -350,13 +365,20 @@ async function waitIdle(sessionId: string): Promise<void> {
   while (sessionIsRunning(sessionId)) await new Promise((r) => setTimeout(r, 500))
 }
 
-/** Wait until every listed session is idle, or the timeout passes. */
-export async function waitForThreads(sessionIds: string[], timeoutMs: number): Promise<Array<{ sessionId: string; running: boolean }>> {
+/** Wait for idle threads, or for their requested outputs to be submitted or marked missing. */
+export async function waitForThreads(sessionIds: string[], timeoutMs: number, untilOutput = false) {
   const deadline = Date.now() + Math.min(Math.max(timeoutMs, 0), MAX_WAIT_MS)
-  // Give a just-delivered message a moment to start its run.
-  await new Promise((r) => setTimeout(r, 250))
-  while (Date.now() < deadline && sessionIds.some((id) => sessionIsRunning(id))) await new Promise((r) => setTimeout(r, 500))
-  return sessionIds.map((sessionId) => ({ sessionId, running: sessionIsRunning(sessionId) }))
+  const targets = sessionIds.map((sessionId) => ({ sessionId, outputId: RunOutputs.latest(sessionId)?.id }))
+  const snapshots = () => targets.map(({ sessionId, outputId }) => ({
+    sessionId, running: sessionIsRunning(sessionId), output: outputId ? RunOutputs.get(outputId) : null,
+  }))
+  if (!untilOutput) await new Promise((r) => setTimeout(r, 250))
+  let states = snapshots()
+  while (Date.now() < deadline && states.some((s) => untilOutput && s.output ? s.output.status === "pending" : s.running)) {
+    await new Promise((r) => setTimeout(r, Math.min(250, deadline - Date.now())))
+    states = snapshots()
+  }
+  return states
 }
 
 /** Send a message to another session. If it is a finished task child of the
@@ -365,8 +387,9 @@ export async function sendToThread(
   senderSessionId: string | null,
   targetSessionId: string,
   message: string,
-  options: { awaitingReply?: boolean } = {},
-): Promise<{ delivered: "now" | "queued"; done: Promise<void>; task?: OrchestrationTask; stopWaiting: () => void }> {
+  options: { awaitingReply?: boolean; outputSchema?: Record<string, unknown> } = {},
+): Promise<{ delivered: "now" | "queued"; done: Promise<void>; outputId?: string; task?: OrchestrationTask; stopWaiting: () => void }> {
+  if (options.outputSchema) validateOutputSchema(options.outputSchema)
   if (!(await prepareSession(targetSessionId))) throw new Error(`unknown session "${targetSessionId}"`)
   const from = senderSessionId ? sessionLabel(senderSessionId, Store.titleOf(senderSessionId)) : "user"
   const envelope = senderSessionId
@@ -375,9 +398,12 @@ export async function sendToThread(
   const note = senderSessionId ? `[Chunky: the agent in thread "${senderSessionId}" sent this message, not the user.]\n\n` : ""
   const link = Tasks.forChild(targetSessionId)
   const reopen = link && senderSessionId === link.parentSessionId && link.status !== "running"
-  const out = deliverToSession(targetSessionId, { prompt: `${note}${message}${envelope}`, shown: message, from })
+  const out = deliverWithOutput(targetSessionId, {
+    prompt: `${note}${message}${envelope}`, shown: message, from,
+  }, options.outputSchema, reopen ? link.taskId : undefined)
   if (link && reopen) {
     Tasks.reopen(link.taskId)
+    if (!options.outputSchema) RunOutputs.detachTask(link.taskId)
     if (options.awaitingReply) inlineWaiters.add(link.taskId)
     const reopened = Tasks.get(link.taskId)!
     emitTask(reopened)
@@ -390,6 +416,7 @@ export async function sendToThread(
 
 /** On boot, tasks left "running" by a previous process can no longer report. */
 export function reconcileOrphanedTasks(): void {
+  RunOutputs.markOrphansMissing()
   for (const task of Tasks.running()) {
     if (sessionIsRunning(task.childSessionId)) continue
     const answer = Store.lastAssistantText(task.childSessionId)

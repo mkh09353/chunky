@@ -6,16 +6,12 @@ import { z } from "zod"
 import { sessionForThread } from "../thread-context.ts"
 import { ORCHESTRATION_TOOLS, type OrchestrationTool } from "./tool-registry.ts"
 
-function callerSession(config: unknown): string | null {
-  const threadId = (config as any)?.configurable?.thread_id as string | undefined
-  return sessionForThread(threadId) ?? threadId ?? null
-}
-
 function toLangchain(def: OrchestrationTool) {
   return tool(
     async (input: Record<string, unknown>, config?: unknown) => {
       try {
-        return await def.handler({ sessionId: callerSession(config) }, input)
+        const threadId = (config as any)?.configurable?.thread_id as string | undefined
+        return await def.handler({ sessionId: sessionForThread(threadId) ?? threadId ?? null, threadId }, input)
       } catch (err) {
         return `Error: ${(err as Error)?.message ?? String(err)}`
       }

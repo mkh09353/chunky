@@ -12,18 +12,21 @@ import { Store } from "../store.ts"
 import { getProvider, listProviders } from "../providers/registry.ts"
 import { sessionIsRunning } from "../session-bus.ts"
 import { listRepos } from "../repos.ts"
-import { Personas, Tasks } from "./db.ts"
+import { Personas, RunOutputs, Tasks } from "./db.ts"
 import { readThread, searchThreads } from "./search.ts"
 import {
   cancelTask,
   delegateTask,
   resolveRepoPath,
+  renderOutput,
   sendToThread,
   taskStatus,
   waitForTask,
   waitForThreads,
 } from "./tasks.ts"
 import { createPersona, heartbeat, messagePersona, personaForSession, postPersonaUpdate, scheduleWake, updatePersona } from "./personas.ts"
+
+import { outputSchemaField } from "./run-output.ts"
 
 const MEMORY_CAP = 8_000
 import { harnessInfos } from "../harness/registry.ts"
@@ -117,6 +120,7 @@ export const CORE_TOOLS: OrchestrationTool[] = [
       "Use isolation:'worktree' whenever another thread may edit the same repo. Use mode:'wait' only if you need the answer this turn. Returns a task_id and the child session id.",
     shape: {
       task: z.string().describe("Self-contained brief for the sub-agent."),
+      output_schema: outputSchemaField,
       title: z.string().optional().describe("Short title for the child thread (sidebar)."),
       provider: providerField,
       model: modelField,
@@ -132,13 +136,13 @@ export const CORE_TOOLS: OrchestrationTool[] = [
       const parent = requireSession(ctx)
       const out = await delegateTask(parent, {
         task: a.task, title: a.title, provider: a.provider, model: a.model, effort: a.effort, persona: a.persona,
-        role: a.role, workspace: resolveRepoPath(a.workspace), isolation: a.isolation,
+        outputSchema: a.output_schema, role: a.role, workspace: resolveRepoPath(a.workspace), isolation: a.isolation,
       })
       const head = `Started task ${out.task!.taskId} → session ${out.sessionId} on ${out.selection.provider}${out.selection.model ? `/${out.selection.model}` : ""}${out.workspace ? ` in ${out.workspace}` : ""}.`
       if (a.mode === "wait") {
         const done = await waitForTask(out.task!.taskId, a.timeout_ms ?? 120_000)
         if (done.status === "running") return `${head}\nStill running after the wait; you'll get a <chunky_task_result> when it finishes.`
-        return `${head}\nStatus: ${done.status}\n\n${done.result ?? done.error ?? "(no output)"}`
+        return [head, `Status: ${done.status}`, done.result ?? done.error ?? "(no output)", renderOutput(done.output, done.outputMissing)].filter(Boolean).join("\n\n")
       }
       return `${head}\nIt will report back here with a <chunky_task_result>. Don't poll; continue other work or end your turn.`
     },
@@ -156,6 +160,7 @@ export const CORE_TOOLS: OrchestrationTool[] = [
         `child session: ${t.childSessionId}`,
         t.error ? `error: ${t.error}` : "",
         t.result ? `\nresult:\n${t.result}` : "",
+        renderOutput(t.output, t.outputMissing),
       ].filter(Boolean).join("\n")
     },
   },
@@ -186,6 +191,7 @@ export const CORE_TOOLS: OrchestrationTool[] = [
       "Start a new top-level thread (NOT linked to you; it won't report back). Use when the user asks for a separate thread they'll follow themselves. For sub-agents that report back, use delegate_task.",
     shape: {
       prompt: z.string(),
+      output_schema: outputSchemaField,
       title: z.string().optional(),
       provider: providerField,
       model: modelField,
@@ -197,7 +203,7 @@ export const CORE_TOOLS: OrchestrationTool[] = [
     async handler(ctx, a) {
       const out = await delegateTask(ctx.sessionId, {
         task: a.prompt, title: a.title, provider: a.provider, model: a.model, effort: a.effort, persona: a.persona,
-        workspace: resolveRepoPath(a.workspace), isolation: a.isolation, link: false,
+        workspace: resolveRepoPath(a.workspace), isolation: a.isolation, link: false, outputSchema: a.output_schema,
       })
       return `Launched thread ${out.sessionId} on ${out.selection.provider}${out.selection.model ? `/${out.selection.model}` : ""}.`
     },
@@ -255,13 +261,14 @@ export const CORE_TOOLS: OrchestrationTool[] = [
     shape: {
       session_id: z.string().describe("Target session id (prefix ok) or persona @handle."),
       message: z.string(),
+      output_schema: outputSchemaField,
       wait: z.boolean().optional().describe("Wait (up to timeout_ms) for the turn it triggers and return its answer."),
       timeout_ms: z.number().optional(),
     },
     async handler(ctx, a) {
       const id = resolveSessionRef(a.session_id)
       if (id === ctx.sessionId) throw new Error("cannot send to yourself")
-      const out = await sendToThread(ctx.sessionId, id, a.message, { awaitingReply: a.wait === true })
+      const out = await sendToThread(ctx.sessionId, id, a.message, { awaitingReply: a.wait === true, outputSchema: a.output_schema })
       if (!a.wait) return `Delivered to ${id} (${out.delivered}).${out.task ? ` Task ${short(out.task.taskId)} re-opened; it will report back.` : ""}`
       const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), Math.min(a.timeout_ms ?? 120_000, 600_000)))
       const res = await Promise.race([out.done.then(() => "done" as const), timeout])
@@ -269,18 +276,27 @@ export const CORE_TOOLS: OrchestrationTool[] = [
         out.stopWaiting()
         return `Delivered to ${id}; still working after the wait.${out.task ? " It will report back with a <chunky_task_result> when done." : ""}`
       }
-      return `Reply from ${id}:\n\n${Store.lastAssistantText(id) ?? "(no answer)"}`
+      const output = out.outputId ? RunOutputs.get(out.outputId) : null
+      return [`Reply from ${id}:`, Store.lastAssistantText(id) ?? "(no answer)", renderOutput(output?.output, output?.status === "missing")].filter(Boolean).join("\n\n")
     },
   },
   {
     name: "thread_wait",
     readOnly: true,
     description: "Block until the listed threads are idle (or timeout), then return each one's latest answer. Prefer task notifications; use this only when you must synchronize now.",
-    shape: { session_ids: z.array(z.string()), timeout_ms: z.number().optional() },
+    shape: {
+      session_ids: z.array(z.string()), timeout_ms: z.number().optional(),
+      until_output: z.boolean().optional().describe("Return as soon as the requested outputs are submitted or marked missing."),
+    },
     async handler(_ctx, a) {
       const ids = (a.session_ids as string[]).map(resolveSessionRef)
-      const states = await waitForThreads(ids, a.timeout_ms ?? 120_000)
-      return states.map((s) => `## ${s.sessionId} · ${s.running ? "still running" : "idle"}\n${s.running ? "" : (Store.lastAssistantText(s.sessionId) ?? "(no answer)").slice(0, 4000)}`).join("\n\n")
+      const states = await waitForThreads(ids, a.timeout_ms ?? 120_000, a.until_output)
+      return states.map((s) => [
+        `## ${s.sessionId} · ${s.running ? "still running" : "idle"}`,
+        renderOutput(s.output?.output, s.output?.status === "missing"),
+        s.output?.status === "pending" ? "Structured output pending." : "",
+        s.running ? "" : (Store.lastAssistantText(s.sessionId) ?? "(no answer)").slice(0, 4000),
+      ].filter(Boolean).join("\n")).join("\n\n")
     },
   },
   {

@@ -543,7 +543,7 @@ function startRun(
   sessionId: string,
   text: string,
   images?: InputImage[],
-  options?: { suppressCacheWarning?: boolean; wakeProvenance?: DetachedWakeProvenance },
+  options?: { suppressCacheWarning?: boolean; wakeProvenance?: DetachedWakeProvenance; outputId?: string },
   turn?: number,
 ): Promise<void> {
   const workspace = Store.workspaceOf(sessionId)
@@ -741,7 +741,7 @@ installSessionBus({
   emitLiveEvent(sessionId, ev) {
     emitLiveTo(sessionId, ev)
   },
-  dispatch(sessionId, text) {
+  dispatch(sessionId, text, outputId) {
     // A bus delivery can originate INSIDE another session's tool call
     // (send_to_session, ship_goal). Run the new session's turn on a CLEARED
     // async-local store so its LLM tokens stream only through its own
@@ -750,7 +750,7 @@ installSessionBus({
     const turns = busTurns.get(sessionId)
     const turn = turns?.shift()
     if (turns?.length === 0) busTurns.delete(sessionId)
-    return AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () => startRun(sessionId, text, undefined, undefined, turn))
+    return AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () => startRun(sessionId, text, undefined, outputId ? { outputId } : undefined, turn))
   },
   isRunning(sessionId) {
     return running.has(sessionId)

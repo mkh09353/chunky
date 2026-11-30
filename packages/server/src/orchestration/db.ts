@@ -41,6 +41,16 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS orchestration_tasks_parent ON orchestration_tasks(parent_session_id, created_at);
   CREATE INDEX IF NOT EXISTS orchestration_tasks_child ON orchestration_tasks(child_session_id);
+  CREATE TABLE IF NOT EXISTS orchestration_run_outputs (
+    id          TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    task_id     TEXT,
+    schema_json TEXT NOT NULL,
+    output_json TEXT,
+    status      TEXT NOT NULL DEFAULT 'pending'
+  );
+  CREATE INDEX IF NOT EXISTS orchestration_run_outputs_session ON orchestration_run_outputs(session_id);
+  CREATE INDEX IF NOT EXISTS orchestration_run_outputs_task ON orchestration_run_outputs(task_id);
   CREATE TABLE IF NOT EXISTS personas (
     id                 TEXT PRIMARY KEY,
     handle             TEXT NOT NULL UNIQUE,
@@ -116,6 +126,54 @@ export const HarnessSessions = {
   },
 }
 
+// ---- structured run outputs ----
+
+type RunOutputRow = {
+  id: string; schema_json: string; output_json: string | null; status: "pending" | "submitted" | "missing"
+}
+
+function runOutputFromRow(row: RunOutputRow | null) {
+  if (!row) return null
+  return {
+    id: row.id,
+    schema: JSON.parse(row.schema_json) as Record<string, unknown>,
+    status: row.status,
+    ...(row.output_json !== null ? { output: JSON.parse(row.output_json) as unknown } : {}),
+  }
+}
+
+export const RunOutputs = {
+  create(id: string, sessionId: string, schema: Record<string, unknown>, taskId?: string): void {
+    db.query("INSERT INTO orchestration_run_outputs (id, session_id, task_id, schema_json) VALUES (?, ?, ?, ?)")
+      .run(id, sessionId, taskId ?? null, JSON.stringify(schema))
+  },
+  get(id: string) {
+    return runOutputFromRow(db.query("SELECT * FROM orchestration_run_outputs WHERE id=?").get(id) as RunOutputRow | null)
+  },
+  latest(sessionId: string) {
+    return runOutputFromRow(db.query("SELECT * FROM orchestration_run_outputs WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(sessionId) as RunOutputRow | null)
+  },
+  forTask(taskId: string) {
+    return runOutputFromRow(db.query("SELECT * FROM orchestration_run_outputs WHERE task_id=? ORDER BY rowid DESC LIMIT 1").get(taskId) as RunOutputRow | null)
+  },
+  submit(id: string, json: string): boolean {
+    return db.query("UPDATE orchestration_run_outputs SET output_json=?, status='submitted' WHERE id=? AND status='pending'")
+      .run(json, id).changes > 0
+  },
+  markMissing(id: string): void {
+    db.query("UPDATE orchestration_run_outputs SET status='missing' WHERE id=? AND status='pending'").run(id)
+  },
+  markOrphansMissing(): void {
+    db.query("UPDATE orchestration_run_outputs SET status='missing' WHERE status='pending'").run()
+  },
+  detachTask(taskId: string): void {
+    db.query("UPDATE orchestration_run_outputs SET task_id=NULL WHERE task_id=?").run(taskId)
+  },
+  remove(id: string): void {
+    db.query("DELETE FROM orchestration_run_outputs WHERE id=?").run(id)
+  },
+}
+
 // ---- tasks ----
 
 type TaskRow = {
@@ -125,7 +183,11 @@ type TaskRow = {
 }
 
 function taskFromRow(r: TaskRow): OrchestrationTask {
+  const output = RunOutputs.forTask(r.task_id)
   return {
+    ...(output ? { outputSchema: output.schema } : {}),
+    ...(output?.status === "submitted" ? { output: output.output } : {}),
+    ...(output?.status === "missing" ? { outputMissing: true } : {}),
     taskId: r.task_id,
     parentSessionId: r.parent_session_id,
     childSessionId: r.child_session_id,

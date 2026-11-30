@@ -68,6 +68,9 @@ export async function runHarnessTurn(input: HarnessRunInput): Promise<string> {
     }
     input.emit(ev)
   }
+  // runAgent registers the same ThreadManager for native and harness turns.
+  // Claude Code defers MCP tools itself; other drivers get the smaller list.
+  const exposure = driver.id === "claude-code" ? "full" : "deferred"
   HarnessSessions.set(input.sessionId, LAST_RUNTIME_KEY, driver.id)
   try {
     return await runDriver()
@@ -87,7 +90,7 @@ export async function runHarnessTurn(input: HarnessRunInput): Promise<string> {
     workspace: input.workspace ?? homedir(),
     selection: input.selection,
     systemAppend: harnessSystemAppend(input.sessionId),
-    mcp: mcpAvailable() ? mcpServerConfig(input.sessionId, driver!.id) : null,
+    mcp: mcpAvailable() ? mcpServerConfig(input.sessionId, driver!.id, exposure) : null,
     emit,
     signal: ac.signal,
   })

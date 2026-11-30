@@ -27,6 +27,7 @@ import { asToolRunResult } from "./tools/result.ts"
 import { peekTaskReminders, consumeTaskReminders } from "./tasks.ts"
 import { streamWithCheckpointRecovery } from "./checkpoint-recovery.ts"
 import { loadAttachmentBase64, type AttachmentRef } from "./attachments.ts"
+import { activateRunOutput, outputRetryPrompt } from "./orchestration/run-output.ts"
 import { HarnessSessions } from "./orchestration/db.ts"
 
 export type { Emit } from "./event-emitter.ts"
@@ -398,6 +399,7 @@ export async function runAgent(
     suppressCacheWarning?: boolean
     wakeProvenance?: DetachedWakeProvenance
     turnIndex?: number
+    outputId?: string
     onToolBoundary?: () => InterjectionBoundary | undefined
   },
 ): Promise<void> {
@@ -522,7 +524,9 @@ export async function runAgent(
     }
   }
 
+  const closeOutput = options?.outputId ? activateRunOutput(sessionId, options.outputId) : undefined
   try {
+    let outputRetried = false
     let prompt = text
     let pendingInterjections: InterjectionBoundary = { prompts: [], texts: [], images: [] }
     let turnImages = images
@@ -556,6 +560,13 @@ export async function runAgent(
 
       const step = decideGoalStep(Store.getGoal(sessionId), abort?.signal.aborted ?? false)
       if (step.kind === "stop") {
+        const retry = !outputRetried && !abort?.signal.aborted && outputRetryPrompt(options?.outputId)
+        if (retry) {
+          outputRetried = true
+          emit({ type: "message.user", text: "You must call submit_output before finishing.", from: "orchestrator" })
+          prompt = retry
+          continue
+        }
         emitGoalStop(sessionId, step.reason, emit)
         break
       }
@@ -592,6 +603,7 @@ export async function runAgent(
       )
     }
   } finally {
+    closeOutput?.()
     threads.dispose()
     emit({ type: "session.status", sessionId, status: "idle" })
   }

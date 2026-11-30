@@ -4,6 +4,7 @@ import type { z } from "zod"
 export interface OrchestrationContext {
   /** The calling session (null for anonymous/system callers). */
   sessionId: string | null
+  threadId?: string
 }
 
 export interface OrchestrationTool {

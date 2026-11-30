@@ -23,7 +23,7 @@ export interface SessionBusImpl {
   /** Emit only to current subscribers; never persist or replay this event. */
   emitLiveEvent(sessionId: string, ev: AgentEvent): void
   /** Start an agent run on the session. Resolves when the run fully completes. */
-  dispatch(sessionId: string, text: string): Promise<void>
+  dispatch(sessionId: string, text: string, outputId?: string): Promise<void>
   /** Whether the session has an in-flight run right now. */
   isRunning(sessionId: string): boolean
   /** Abort the session's in-flight run (if any). */
@@ -39,6 +39,7 @@ interface QueuedMessage {
   shown: string | (() => string)
   /** Short human label of the sending session. */
   from: string
+  outputId?: string
   /** Resolves when the delivered message's run completes. */
   resolve: () => void
 }
@@ -104,7 +105,7 @@ function startDelivery(sessionId: string, msg: QueuedMessage): void {
   const shown = typeof msg.shown === "function" ? msg.shown() : msg.shown
   bus.emitUserMessage(sessionId, shown, msg.from)
   void bus
-    .dispatch(sessionId, prompt)
+    .dispatch(sessionId, prompt, msg.outputId)
     .catch(() => {
       // dispatch/run errors surface on the TARGET's stream; the sender only
       // cares that the attempt finished.
@@ -122,7 +123,7 @@ function startDelivery(sessionId: string, msg: QueuedMessage): void {
  */
 export function deliverToSession(
   sessionId: string,
-  message: { prompt: string | (() => string); shown: string | (() => string); from: string },
+  message: { prompt: string | (() => string); shown: string | (() => string); from: string; outputId?: string },
 ): { delivered: "now" | "queued"; done: Promise<void> } {
   if (!impl) throw new Error("session bus not installed (server not fully started)")
 

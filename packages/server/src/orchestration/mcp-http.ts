@@ -7,12 +7,12 @@
 // session id. The token (not anything in the request body) decides who the
 // caller is, so a harness can only act as the thread it is running for.
 import { randomBytes } from "node:crypto"
-import { z } from "zod"
-import { ORCHESTRATION_TOOLS, orchestrationTool } from "./tool-registry.ts"
+import { ORCHESTRATION_TOOLS } from "./tool-registry.ts"
+import { harnessTools, mcpInputSchema, parseToolArguments, type McpExposure } from "./features/mcp-surface.ts"
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
-interface TokenBinding { sessionId: string; harness: string; issuedAt: number }
+interface TokenBinding { sessionId: string; harness: string; exposure: McpExposure; issuedAt: number }
 const tokens = new Map<string, TokenBinding>()
 const bySession = new Map<string, string>()
 
@@ -27,12 +27,13 @@ export function mcpEndpointUrl(): string {
 export function mcpAvailable(): boolean { return baseUrl != null }
 
 /** Stable per-process token for a session's harness runs. */
-export function mcpTokenFor(sessionId: string, harness: string): string {
-  const existing = bySession.get(sessionId)
+export function mcpTokenFor(sessionId: string, harness: string, exposure: McpExposure = "full"): string {
+  const key = `${sessionId}:${harness}:${exposure}`
+  const existing = bySession.get(key)
   if (existing) return existing
   const token = `chm_${randomBytes(24).toString("base64url")}`
-  tokens.set(token, { sessionId, harness, issuedAt: Date.now() })
-  bySession.set(sessionId, token)
+  tokens.set(token, { sessionId, harness, exposure, issuedAt: Date.now() })
+  bySession.set(key, token)
   return token
 }
 
@@ -42,25 +43,22 @@ export function mcpBindingFor(token: string | null | undefined): TokenBinding | 
 }
 
 /** Everything a harness needs to reach the endpoint as `sessionId`. */
-export function mcpServerConfig(sessionId: string, harness: string): { url: string; token: string; headers: Record<string, string> } {
-  const token = mcpTokenFor(sessionId, harness)
-  return { url: mcpEndpointUrl(), token, headers: { Authorization: `Bearer ${token}` } }
+export function mcpServerConfig(sessionId: string, harness: string, exposure: McpExposure = "full"): { url: string; token: string; headers: Record<string, string> } {
+  const token = mcpTokenFor(sessionId, harness, exposure)
+  return { url: `${mcpEndpointUrl()}?exposure=${exposure}`, token, headers: { Authorization: `Bearer ${token}` } }
 }
 
-let cachedToolList: unknown[] | null = null
-function toolList(): unknown[] {
-  if (cachedToolList) return cachedToolList
-  cachedToolList = ORCHESTRATION_TOOLS.map((t) => {
-    const schema = z.toJSONSchema(z.object(t.shape), { target: "draft-7", unrepresentable: "any" }) as Record<string, unknown>
-    delete schema.$schema
-    return {
-      name: t.name,
-      description: t.description,
-      inputSchema: schema,
-      annotations: { readOnlyHint: !!t.readOnly, destructiveHint: false, openWorldHint: false },
-    }
-  })
-  return cachedToolList
+function exposedTools(exposure: McpExposure) {
+  return [...ORCHESTRATION_TOOLS, ...harnessTools(exposure)]
+}
+
+function toolList(exposure: McpExposure) {
+  return exposedTools(exposure).map((t) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: mcpInputSchema(t),
+    annotations: { readOnlyHint: !!t.readOnly, destructiveHint: false, openWorldHint: false },
+  }))
 }
 
 type JsonRpc = { jsonrpc?: string; id?: string | number | null; method?: string; params?: any }
@@ -88,17 +86,14 @@ async function handleOne(msg: JsonRpc, binding: TokenBinding): Promise<unknown |
     case "ping":
       return reply({})
     case "tools/list":
-      return reply({ tools: toolList() })
+      return reply({ tools: toolList(binding.exposure) })
     case "tools/call": {
       const name = msg.params?.name as string | undefined
-      const tool = name ? orchestrationTool(name) : undefined
+      const tool = exposedTools(binding.exposure).find((candidate) => candidate.name === name)
       if (!tool) return fail(-32602, `unknown tool: ${name}`)
-      const parsed = z.object(tool.shape).safeParse(msg.params?.arguments ?? {})
-      if (!parsed.success) {
-        return reply({ content: [{ type: "text", text: `invalid arguments: ${parsed.error.message}` }], isError: true })
-      }
       try {
-        const text = await tool.handler({ sessionId: binding.sessionId }, parsed.data)
+        const args = parseToolArguments(tool, msg.params?.arguments ?? {})
+        const text = await tool.handler({ sessionId: binding.sessionId }, args)
         return reply({ content: [{ type: "text", text }] })
       } catch (err) {
         return reply({ content: [{ type: "text", text: (err as Error)?.message ?? String(err) }], isError: true })

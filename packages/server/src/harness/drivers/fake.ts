@@ -9,14 +9,15 @@ import { TurnEmitter } from "../turn-emitter.ts"
 
 const turns = new Map<string, number>()
 
-async function mcpCall(url: string, headers: Record<string, string>, name: string, args: unknown): Promise<{ ok: boolean; text: string }> {
+async function mcpCall(url: string, headers: Record<string, string>, name: string | null, args: unknown): Promise<{ ok: boolean; text: string }> {
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...(name ? { method: "tools/call", params: { name, arguments: args } } : { method: "tools/list" }) }),
   })
   const body = (await res.json()) as any
   if (body.error) return { ok: false, text: body.error.message }
+  if (!name) return { ok: true, text: JSON.stringify(body.result.tools.map((tool: { name: string }) => tool.name)) }
   const text = (body.result?.content ?? []).map((c: any) => c.text ?? "").join("\n")
   return { ok: !body.result?.isError, text }
 }
@@ -41,6 +42,10 @@ export const fakeDriver: HarnessDriver = {
     if (req.signal.aborted) return { nativeSessionId: nativeId, finalText: out.finish("interrupted") }
     const results: string[] = []
     for (const line of req.prompt.split("\n")) {
+      if (line.trim() === "MCP_LIST" && req.mcp) {
+        results.push((await mcpCall(req.mcp.url, req.mcp.headers, null, {})).text)
+        continue
+      }
       const m = /^MCP (\S+) (.*)$/.exec(line.trim())
       if (!m || !req.mcp) continue
       const id = `fake-tool-${n}-${results.length}`
@@ -55,6 +60,12 @@ export const fakeDriver: HarnessDriver = {
     const last = req.prompt.trim().split("\n").filter((l) => !l.startsWith("MCP ")).at(-1) ?? ""
     out.text(`echo(turn ${n}): ${last.slice(0, 400)}`)
     if (results.length) out.text(`\n\ntool results:\n${results.join("\n---\n")}`)
+    // Report-back prompts are hidden in the transcript. Echo their structured
+    // fields so integration tests can verify what the parent actually received.
+    if (/^<chunky_task_result /m.test(req.prompt)) {
+      const fields = req.prompt.match(/^(?:<output>.*<\/output>|<output_missing \/>)$/gm)
+      if (fields?.length) out.text(`\n\n${fields.join("\n")}`)
+    }
     if (req.systemAppend.includes("<persona")) out.text(`\n\n[persona active]`)
     out.usage({ inputTokens: req.prompt.length, outputTokens: 10 })
     return { nativeSessionId: nativeId, finalText: out.finish("complete") }

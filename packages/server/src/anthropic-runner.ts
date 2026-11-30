@@ -429,7 +429,7 @@ export function createChunkySdkMcpServer(
         def.name,
         def.description,
         def.shape,
-        (args) => def.handler({ sessionId: sessionForThread(callerThreadId) ?? callerThreadId }, args),
+        (args) => def.handler({ sessionId: sessionForThread(callerThreadId) ?? callerThreadId, threadId: callerThreadId }, args),
         emit,
         def.readOnly ? readOnly : undefined,
       )),

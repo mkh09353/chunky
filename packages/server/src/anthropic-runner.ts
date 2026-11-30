@@ -78,7 +78,7 @@ import { notes, notesInputShape } from "./tools/notes.ts"
 import { compact_context, compactContextInputShape, get_context_remaining, getContextRemainingInputShape } from "./tools/context.ts"
 import { papercut, papercutInputShape } from "./tools/papercut.ts"
 import { review, reviewInputShape } from "./tools/review.ts"
-import { browserTools, open_app_browser } from "./tools/browser.ts"
+import { browserToolAvailable } from "./orchestration/features/previews.ts"
 import { zooTools } from "./tools/zoo.ts"
 import { getFreshAccessToken, isMcpAuthorized } from "./mcp-auth.ts"
 import { ORCHESTRATION_TOOLS } from "./orchestration/tool-registry.ts"
@@ -120,8 +120,6 @@ export const CHUNKY_TOOLS = [
   compact_context,
   papercut,
   review,
-  ...browserTools,
-  open_app_browser,
   request_api_key,
   ...zooTools,
 ]
@@ -228,16 +226,6 @@ export function createChunkySdkMcpServer(
     emitToolProgress: (toolCallId: string, chunk: string) => emit({ type: "tool.progress", id: toolCallId, chunk }),
   } }
   const browserTier = appBrowserTier()
-  const appBrowserTools = browserTier === "cdp"
-    ? [...browserTools, open_app_browser]
-    : browserTier === "open" ? [open_app_browser] : []
-  const wrappedAppBrowserTools = appBrowserTools.map((browserTool: any) => wrapChunkyTool(
-    browserTool.name,
-    browserTool.description,
-    browserTool.schema.shape,
-    (args) => browserTool.invoke(args, runConfig),
-    emit,
-  ))
   const wrappedRequestApiKey = browserTier ? [wrapChunkyTool(
     request_api_key.name,
     request_api_key.description,
@@ -309,7 +297,6 @@ export function createChunkySdkMcpServer(
       wrapChunkyTool(compact_context.name, compact_context.description, compactContextInputShape, (args) => compact_context.invoke(args, runConfig), emit),
       wrapChunkyTool(papercut.name, papercut.description, papercutInputShape, (args) => papercut.invoke(args, runConfig), emit),
       ...wrappedRequestApiKey,
-      ...wrappedAppBrowserTools,
       ...wrappedZooTools,
       wrapChunkyTool(
         fileTools.edit.name,
@@ -425,7 +412,7 @@ export function createChunkySdkMcpServer(
         (args) => shipGoal.invoke(args, runConfig),
         emit,
       ),
-      ...ORCHESTRATION_TOOLS.map((def) => wrapChunkyTool(
+      ...ORCHESTRATION_TOOLS.filter((def) => browserToolAvailable(def.name, browserTier)).map((def) => wrapChunkyTool(
         def.name,
         def.description,
         def.shape,

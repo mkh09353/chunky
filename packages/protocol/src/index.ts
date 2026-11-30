@@ -14,6 +14,7 @@ import type { McpSurfaceEvent } from "./features/mcp-surface.ts"
 import type { LifecycleEvent } from "./features/lifecycle.ts"
 import type { SecretsEvent } from "./features/secrets.ts"
 import type { PreviewsEvent } from "./features/previews.ts"
+export type { ArtifactHtmlEvent, ArtifactVideoEvent, PreviewsEvent } from "./features/previews.ts"
 import type { OrchestrationTask, PersonaUpdate, HarnessInfo } from "./orchestration.ts"
 
 /**
@@ -1014,6 +1015,8 @@ export const ROUTES = {
 export interface AppBrowserEndpoint {
   /** DevTools port on 127.0.0.1. */
   cdpPort: number
+  /** The pane’s verified CDP page, when available. */
+  targetId?: string
   /** Convenience base, e.g. `http://127.0.0.1:9223` — append /json/version. */
   cdpUrl: string
   /** Which renderer the pane actually got. Only "cef" is CDP-drivable. */
@@ -1028,6 +1031,8 @@ export interface AppBrowserEndpoint {
 /** Body for POST ROUTES.appBrowser. */
 export interface AppBrowserAnnounce {
   cdpPort: number
+  /** The pane’s verified CDP page, when available. */
+  targetId?: string
   renderer: "cef" | "native"
   debuggable: boolean
 }

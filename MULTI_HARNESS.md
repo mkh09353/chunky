@@ -66,3 +66,32 @@ Session summaries carry `parentSessionId`, `taskId`, `taskStatus`, `provider`, `
 
 `bun test src/orchestration src/harness` (e2e over real HTTP/MCP with the fake
 harness, plus driver unit tests). Manual live checks: `drivers/*.manual.ts`.
+
+## Inline previews and the desktop browser
+
+Use `html_render` with `html` or a workspace `path` to render up to 5 MiB of
+HTML inline. Optional inputs are `title`, `kind`, `height`, and `artifact_id`.
+Reuse the returned ID from the same session to update the card. Use
+`html_preview` for a workspace `path` that references relative assets. It
+snapshots the HTML and serves CSS, JavaScript, images, fonts, and media from
+the HTML file's directory. Relative assets reflect the current files on disk.
+References outside the directory, hidden paths, and sibling HTML documents
+are refused. Use inline data for dynamic charts. The sandbox allows inline
+scripts and styles and select public CDNs, and blocks API fetches.
+
+The app uses `GET /api/artifacts/:id/access?v=<version>` to obtain a read-only
+URL scoped to one artifact version. `GET /api/artifacts/:id[.html]` resolves
+to the rendered HTML. Both entry points require the normal API credential.
+The scoped URL works inside the transcript, the browser pane, and an external
+browser. Persistent previews and recordings are disabled in incognito sessions.
+
+All harnesses can call the `browser_*` tools through MCP. Browser controls
+require a Chunky desktop app with the CEF browser pane open.
+`browser_wait_for` supports selectors, visible text, URL substrings, and a
+500 ms network-idle window. `browser_resize` emulates device metrics and
+supports `reset: true`. `browser_set_appearance` overrides color scheme and
+reduced motion. Use `browser_dialog` to accept or dismiss a JavaScript dialog
+and `browser_console` to read recent console messages.
+`browser_recording_start` captures up to 60 seconds, and
+`browser_recording_stop` publishes an inline recording. If `ffmpeg` is
+available, Chunky uses MP4. Otherwise, the transcript plays timed PNG frames.

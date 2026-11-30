@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test"
 import { appBrowserTier, getAppBrowserEndpoint, resetAppBrowserEndpoint, setAppBrowserEndpoint } from "./app-browser.ts"
 import { buildSystemPrompt } from "./prompt.ts"
-import { open_app_browser } from "./tools/browser.ts"
 import { registerThread, unregisterThread } from "./thread-context.ts"
 import { Store } from "./store.ts"
 import { installSessionBus, resetSessionBus } from "./session-bus.ts"
 import { executorToolsFor, getAgent, invalidateAgent } from "./agent.ts"
 import { createChunkySdkMcpServer } from "./anthropic-runner.ts"
+import { orchestrationTool } from "./orchestration/tool-registry.ts"
+
+const openAppBrowser = orchestrationTool("open_app_browser")!.handler
 
 const SELECTION = { provider: "codex", model: "gpt-5.5" } as const
 const CDP_TOOLS = ["browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_scroll", "browser_back", "browser_forward", "browser_screenshot", "browser_evaluate"]
@@ -86,14 +88,10 @@ test("tier changes invalidate cached agents but same-tier announcements do not",
 
 test("open_app_browser requires an announced app endpoint and http(s) URL", async () => {
   resetAppBrowserEndpoint()
-  const absent = await open_app_browser.invoke({ url: "https://example.test" })
-  expect(absent.ok).toBe(false)
-  expect(absent.promptText).toContain("the Chunky desktop app isn't running")
+  await expect(openAppBrowser({ sessionId: null }, { url: "https://example.test" })).rejects.toThrow("desktop app isn't running")
 
   setAppBrowserEndpoint({ cdpPort: 9223, renderer: "native", debuggable: false })
-  const invalid = await open_app_browser.invoke({ url: "file:///tmp/result.html" })
-  expect(invalid.ok).toBe(false)
-  expect(invalid.promptText).toContain("http or https")
+  await expect(openAppBrowser({ sessionId: null }, { url: "file:///tmp/result.html" })).rejects.toThrow("http or https")
   resetAppBrowserEndpoint()
 })
 
@@ -112,12 +110,8 @@ test("open_app_browser emits a live-only session event without persisting it", a
   })
 
   try {
-    const result = await open_app_browser.invoke(
-      { url: "http://127.0.0.1:3000/result" },
-      { configurable: { thread_id: sessionId } },
-    )
-    expect(result.ok).toBe(true)
-    expect(result.promptText).toBe("Opened http://127.0.0.1:3000/result in the user's app browser.")
+    const result = await openAppBrowser({ sessionId }, { url: "http://127.0.0.1:3000/result" })
+    expect(result).toBe("Opened http://127.0.0.1:3000/result in the user's app browser.")
     expect(events).toEqual([{ sessionId, event: { type: "app.open_url", url: "http://127.0.0.1:3000/result" } }])
     expect(Store.history(sessionId).some((event) => event.type === "app.open_url")).toBe(false)
   } finally {

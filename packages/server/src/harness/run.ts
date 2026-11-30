@@ -11,7 +11,7 @@ import { mcpAvailable, mcpServerConfig } from "../orchestration/mcp-http.ts"
 import { orchestrationGuide } from "../orchestration/tools.ts"
 import { personaForSession, personaPromptBlock } from "../orchestration/personas.ts"
 import { loadAttachmentBase64, type AttachmentRef } from "../attachments.ts"
-import { harnessDriver } from "./registry.ts"
+import { harnessDriver, harnessDriverForProvider } from "./registry.ts"
 import { Store } from "../store.ts"
 import { formatPortableHandoff } from "../portable-handoff.ts"
 import type { UsageDelta } from "@chunky/protocol"
@@ -37,7 +37,7 @@ export function harnessSystemAppend(sessionId: string): string {
 export async function runHarnessTurn(input: HarnessRunInput): Promise<string> {
   const provider = getProvider(input.selection.provider)
   if (!provider || provider.runtime !== "harness") throw new Error(`provider ${input.selection.provider} is not a harness`)
-  const driver = harnessDriver(provider.harness)
+  const driver = harnessDriverForProvider(provider.id) ?? harnessDriver(provider.harness)
   if (!driver) throw new Error(`no driver for harness ${provider.harness}`)
   const previous = HarnessSessions.get(input.sessionId, driver.id)
   const resumeId = previous?.nativeId ?? null

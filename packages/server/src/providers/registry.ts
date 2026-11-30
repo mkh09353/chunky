@@ -146,7 +146,8 @@ export type ProviderDef = ProviderBase &
         /** An external agent harness (Claude Code, Codex CLI, Cursor, Antigravity, Pi)
          *  owns the whole loop; see harness/. */
         runtime: "harness"
-        harness: "claude-code" | "codex" | "cursor" | "antigravity" | "pi"
+        /** Driver id (claude-code, codex, cursor, antigravity, pi; `fake` in tests). */
+        harness: string
         buildModel?: never
       }
   )
@@ -546,7 +547,7 @@ registerHarnessProviders(registerProvider)
 // Settings are deliberately consulted on first use, not while this module is
 // being evaluated. Tests (and embedders) commonly select CHUNKY_SETTINGS after
 // importing the registry, and settings are user-editable between requests.
-const BUILT_INS = new Set(["zen", "codex", "grok", "anthropic", "telnyx", "opencode-go", "claude-code", "codex-cli", "cursor", "antigravity", "pi"])
+const BUILT_INS = new Set(["zen", "codex", "grok", "anthropic", "telnyx", "opencode-go", "claude-code", "codex-cli", "cursor", "antigravity", "pi", "fake-harness"])
 let loadedCustomSignature = ""
 function ensureCustomProviders(): void {
   const custom = loadSettings().customProviders ?? []

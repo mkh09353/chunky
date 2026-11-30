@@ -55,6 +55,7 @@ import { goto_definition, find_references } from "./tools/codegraph.ts"
 import { goalTools } from "./tools/goal.ts"
 import { read } from "./tools/read.ts"
 import { sessionTools } from "./tools/sessions.ts"
+import { orchestrationLangchainTools } from "./orchestration/langchain-tools.ts"
 import { shipGoal } from "./tools/ship.ts"
 import { sidekick } from "./tools/sidekick.ts"
 import { spawnThread } from "./tools/spawn-thread.ts"
@@ -403,6 +404,7 @@ export function executorToolsFor(selection: AgentSelection, sessionId?: string) 
     updateTodos,
     shipGoal,
     ...sessionTools,
+    ...orchestrationLangchainTools,
     workflow,
     manageModels,
     manageProvidersTool,

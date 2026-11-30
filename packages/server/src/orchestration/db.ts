@@ -75,13 +75,23 @@ db.exec(`
     indexed_seq  INTEGER NOT NULL,
     indexed_at   INTEGER NOT NULL
   );
-  CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(
-    session_id UNINDEXED,
-    title,
-    body,
-    tokenize = 'porter unicode61'
-  );
 `)
+// FTS5 creation races when two processes open a fresh database at once (the
+// loser sees the winner's shadow tables). Check first, and tolerate the race.
+function ensureSearchTable(): void {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const exists = db.query("SELECT 1 FROM sqlite_master WHERE name='thread_search'").get()
+    if (exists) return
+    try {
+      db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(session_id UNINDEXED, title, body, tokenize = 'porter unicode61')`)
+      return
+    } catch (err) {
+      if (attempt === 4) throw err
+      Bun.sleepSync(20 * (attempt + 1))
+    }
+  }
+}
+ensureSearchTable()
 
 export function orchestrationDb() { return db }
 

@@ -81,6 +81,8 @@ import { review, reviewInputShape } from "./tools/review.ts"
 import { browserTools, open_app_browser } from "./tools/browser.ts"
 import { zooTools } from "./tools/zoo.ts"
 import { getFreshAccessToken, isMcpAuthorized } from "./mcp-auth.ts"
+import { ORCHESTRATION_TOOLS } from "./orchestration/tools.ts"
+import { sessionForThread } from "./thread-context.ts"
 
 const SERVER_NAME = "chunky"
 const ALLOWED_TOOLS = [`mcp__${SERVER_NAME}__*`]
@@ -123,7 +125,10 @@ export const CHUNKY_TOOLS = [
   request_api_key,
   ...zooTools,
 ]
-const SDK_TOOL_NAMES = new Set(CHUNKY_TOOLS.map((chunkyTool) => `mcp__${SERVER_NAME}__${chunkyTool.name}`))
+const SDK_TOOL_NAMES = new Set([
+  ...CHUNKY_TOOLS.map((chunkyTool) => `mcp__${SERVER_NAME}__${chunkyTool.name}`),
+  ...ORCHESTRATION_TOOLS.map((def) => `mcp__${SERVER_NAME}__${def.name}`),
+])
 const knownSessions = new Set<string>()
 
 /** File tools used by the SDK MCP server. Names intentionally remain read/edit. */
@@ -420,6 +425,14 @@ export function createChunkySdkMcpServer(
         (args) => shipGoal.invoke(args, runConfig),
         emit,
       ),
+      ...ORCHESTRATION_TOOLS.map((def) => wrapChunkyTool(
+        def.name,
+        def.description,
+        def.shape,
+        (args) => def.handler({ sessionId: sessionForThread(callerThreadId) ?? callerThreadId }, args),
+        emit,
+        def.readOnly ? readOnly : undefined,
+      )),
     ] as any),
   })
 }

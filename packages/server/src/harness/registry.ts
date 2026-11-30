@@ -11,7 +11,12 @@ import { cursorDriver } from "./drivers/cursor.ts"
 import { antigravityDriver } from "./drivers/antigravity.ts"
 import { piDriver } from "./drivers/pi.ts"
 
-export const HARNESS_DRIVERS: HarnessDriver[] = [claudeCodeDriver, codexDriver, cursorDriver, antigravityDriver, piDriver]
+import { fakeDriver } from "./drivers/fake.ts"
+
+export const HARNESS_DRIVERS: HarnessDriver[] = [
+  claudeCodeDriver, codexDriver, cursorDriver, antigravityDriver, piDriver,
+  ...(process.env.CHUNKY_FAKE_HARNESS === "1" ? [fakeDriver] : []),
+]
 
 const DETECT_TTL_MS = 30_000
 const detections = new Map<string, { at: number; value: HarnessDetection; pending?: Promise<HarnessDetection> }>()

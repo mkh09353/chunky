@@ -6,6 +6,7 @@ import type { ModelInfo } from "../../providers/models-catalog.ts"
 import { captureOutput, JsonRpcError, JsonRpcProcess } from "../jsonrpc.ts"
 import type { HarnessDetection, HarnessDriver, HarnessTurnRequest, HarnessTurnResult } from "../types.ts"
 import { stringifyOutput, TurnEmitter } from "../turn-emitter.ts"
+import { usageLimitMessage } from "../../usage-limit.ts"
 
 const STARTUP_TIMEOUT_MS = 30_000
 const AUTH_TIMEOUT_MS = 60_000
@@ -383,7 +384,10 @@ export function createAcpDriver(options: AcpDriverOptions): HarnessDriver {
       req.signal.addEventListener("abort", interrupt, { once: true })
       try {
         const reason = await Promise.race([run(), interrupted])
-        return { nativeSessionId: connection.state?.sessionId, finalText: finalText ?? out.finish(reason) }
+        const text = finalText ?? out.finish(reason)
+        const limit = reason === "error" ? usageLimitMessage(text) : undefined
+        if (limit) out.error(limit)
+        return { nativeSessionId: connection.state?.sessionId, finalText: text }
       } catch (error) {
         if (req.signal.aborted) return { nativeSessionId: connection.state?.sessionId, finalText: finalText ?? out.finish("interrupted") }
         dispose(req.sessionId, connection)

@@ -26,6 +26,7 @@ export interface SessionBusImpl {
   dispatch(sessionId: string, text: string): Promise<void>
   /** Whether the session has an in-flight run right now. */
   isRunning(sessionId: string): boolean
+  isHeld?(sessionId: string): boolean
   /** Abort the session's in-flight run (if any). */
   interrupt?(sessionId: string): boolean
 }
@@ -123,6 +124,7 @@ function startDelivery(sessionId: string, msg: QueuedMessage): void {
 export function deliverToSession(
   sessionId: string,
   message: { prompt: string | (() => string); shown: string | (() => string); from: string },
+  options?: { priority?: boolean },
 ): { delivered: "now" | "queued"; done: Promise<void> } {
   if (!impl) throw new Error("session bus not installed (server not fully started)")
 
@@ -132,7 +134,7 @@ export function deliverToSession(
   })
   const queued: QueuedMessage = { ...message, resolve }
 
-  if (impl.isRunning(sessionId) || queuedCount(sessionId) > 0) {
+  if (impl.isRunning(sessionId) || impl.isHeld?.(sessionId) || (!options?.priority && queuedCount(sessionId) > 0)) {
     const q = queues.get(sessionId) ?? []
     if (q.length >= MAX_QUEUED) throw new Error(`session ${sessionId} already has ${MAX_QUEUED} queued messages`)
     q.push(queued)
@@ -147,7 +149,7 @@ export function deliverToSession(
 /** Called by index.ts whenever a session's run finishes: if messages are parked
  *  behind it, start the next one. (Also self-called between queued messages.) */
 export function drainQueue(sessionId: string): void {
-  if (!impl || impl.isRunning(sessionId)) return
+  if (!impl || impl.isRunning(sessionId) || impl.isHeld?.(sessionId)) return
   const q = queues.get(sessionId)
   const next = q?.shift()
   if (!next) {

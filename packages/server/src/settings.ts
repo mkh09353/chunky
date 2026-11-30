@@ -90,11 +90,20 @@ export interface ModeSpec {
   incognito?: { allow: string[] }
 }
 
-export interface McpServerConfig {
-  url: string
-  oauth: { clientId: string; clientSecret: string; callbackPort?: number; scopes?: string[] }
-  enabled?: boolean
-}
+export type McpServerConfig = { enabled?: boolean } & (
+  | {
+      type?: "http"
+      url: string
+      headers?: Record<string, string>
+      oauth?: { clientId: string; clientSecret: string; callbackPort?: number; scopes?: string[] }
+    }
+  | {
+      type: "stdio"
+      command: string
+      args?: string[]
+      env?: Record<string, string>
+    }
+)
 
 export interface Settings {
   /** Explicit remote MCP servers; tokens live only in AuthStore. */

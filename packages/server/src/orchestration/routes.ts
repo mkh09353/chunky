@@ -7,10 +7,11 @@ import { Store } from "../store.ts"
 import { sessionIsRunning } from "../session-bus.ts"
 import { Personas, Tasks } from "./db.ts"
 import { readThread, searchThreads } from "./search.ts"
-import { cancelTask } from "./tasks.ts"
+import { cancelTask, taskStatus } from "./tasks.ts"
 import { createPersona, ensureHomeSession, heartbeat, messagePersona, updatePersona } from "./personas.ts"
 import { harnessInfos } from "../harness/registry.ts"
 import { FEATURE_ROUTES } from "./tool-registry.ts"
+import { usageHoldFor } from "../usage-holds.ts"
 
 let sessionChanged: (sessionId: string) => void = () => {}
 /** index.ts installs its shell-change fan-out so task/persona changes refresh sidebars. */
@@ -27,6 +28,8 @@ export function orchestrationFields(sessionId: string): Partial<SessionSummary> 
     if (pinned?.provider) { out.provider = pinned.provider; if (pinned.model) out.model = pinned.model }
     const persona = Personas.forSession(sessionId)
     if (persona) out.personaId = persona.id
+    const hold = usageHoldFor(sessionId)
+    if (hold) out.usageHold = hold
   } catch { /* never break a session list */ }
   return out
 }
@@ -60,7 +63,7 @@ export async function handleOrchestrationRoute(req: Request, url: URL, json: Jso
       if (taskMatch[2] && req.method === "POST") return json({ task: await cancelTask(id, "cancelled by user") })
       if (!taskMatch[2] && req.method === "GET") {
         const task = Tasks.resolve(id)
-        return task ? json({ task }) : json({ error: "not found" }, 404)
+        return task ? json({ task: task.status === "running" ? taskStatus(task.taskId) : task }) : json({ error: "not found" }, 404)
       }
     }
     const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/(tasks|persona|transcript)$/)

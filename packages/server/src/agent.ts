@@ -404,7 +404,7 @@ export function executorToolsFor(selection: AgentSelection, sessionId?: string) 
     updateTodos,
     shipGoal,
     ...sessionTools,
-    ...orchestrationLangchainTools,
+    ...orchestrationLangchainTools(),
     workflow,
     manageModels,
     manageProvidersTool,

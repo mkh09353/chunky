@@ -21,6 +21,7 @@ import { join } from "node:path"
 import { mkdtempSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { toolResult } from "./tools/result.ts"
+import { ORCHESTRATION_TOOLS } from "./orchestration/tool-registry.ts"
 
 const selection: AgentSelection = Object.freeze({
   provider: "anthropic",
@@ -72,6 +73,7 @@ async function main() {
   assert(fresh.env?.ANTHROPIC_PROFILE === undefined, "alternate Anthropic auth profiles must be removed")
   assert(fresh.env?.CLAUDE_CODE_USE_GATEWAY === undefined, "enterprise gateway auth must be removed")
   assert(fresh.mcpServers?.chunky?.type === "sdk", "Chunky tools must be an in-process SDK MCP server")
+  assert(fresh.mcpServersDelivery === "initialize", "external MCP credentials must be passed over SDK initialization")
   const repositoryLess = await buildAnthropicOptions(
     { selection, threadId: "22222222-2222-4222-8222-222222222222", emit, repositoryLess: true },
     {
@@ -106,9 +108,11 @@ async function main() {
       "bash", "compact_context", "create_goal", "edit", "fffind", "ffgrep", "get_context_remaining", "get_delegate_status", "get_goal", "get_task_output", "goal_blocked",
       "goal_complete", "kill_task", "load_skill", "manage_models", "manage_providers", "manage_skill_repos", "monitor", "notes", "papercut", "rate_delegate", "read", "recall", "remember", "review", "search_skills",
       "ship_goal", "sidekick", "spawn_thread", "stop_delegate", "update_todos", "workflow", "write",
-    ]),
+      ...ORCHESTRATION_TOOLS.map(({ name }) => name),
+    ].sort()),
     `SDK MCP registered tool set mismatch: ${registeredTools.join(", ")}`,
   )
+  assert(["request_secret", "list_secrets", "delete_secret", "usage_holds"].every((name) => registeredTools.includes(name)), "the SDK loop must expose the secrets and hold tools")
 
   process.env.CHUNKY_FILE_TOOL_PROFILE = "hashline"
   const hashline = await buildAnthropicOptions(

@@ -22,6 +22,7 @@ import { hasAppZoo } from "./app-zoo.ts"
 import { effectiveSidekickConfig, effectiveSidekickSeats, listSidekickSeats, resolveReviewSelection, sidekickFor, type AgentSelection } from "./providers/registry.ts"
 import { ANTHROPIC_SDK_ISOLATION_OPTIONS, anthropicAuthFailureState, anthropicOAuthEnvironment, describeAnthropicAuthFailure, setAnthropicAuthState } from "./providers/anthropic-sdk.ts"
 import { isProviderAuthFailure, ProviderAuthError, providerAuthLabel } from "./providers/auth-error.ts"
+import { resolveSecretValue } from "./secret-store.ts"
 import { promptTokensOf, usageForAnthropicCache, usageFromAnthropicAssistant, usageFromAnthropicResult } from "./usage.ts"
 import { cacheModelKey, noteRequest } from "./cache-watch.ts"
 import type { CacheContext, InputImage } from "./run.ts"
@@ -469,11 +470,18 @@ export async function externalMcpConfig(): Promise<{ servers: Record<string, unk
   const configured = loadSettings().mcpServers ?? {}
   const servers: Record<string, unknown> = {}
   const ids: string[] = []
+  const resolveValues = (values: Record<string, string> = {}) =>
+    Object.fromEntries(Object.entries(values).map(([key, value]) => [key, resolveSecretValue(value)]))
   for (const [id, config] of Object.entries(configured)) {
     if (config.enabled === false) continue
     try {
-      const access = await getFreshAccessToken(id)
-      servers[id] = { type: "http", url: config.url, headers: { Authorization: `Bearer ${access}` } }
+      if (config.type === "stdio") {
+        servers[id] = { type: "stdio", command: config.command, args: config.args, env: resolveValues(config.env) }
+      } else {
+        const headers = resolveValues(config.headers)
+        if (config.oauth) headers.Authorization = `Bearer ${await getFreshAccessToken(id)}`
+        servers[id] = { type: "http", url: config.url, headers }
+      }
       ids.push(id)
     } catch {
       // Unconfigured/unauthorized external MCP servers are absent by design.
@@ -515,6 +523,7 @@ export async function buildAnthropicOptions(
         repoMemory: readRepoMemory(workspace, threadId),
       }),
     ...ANTHROPIC_SDK_ISOLATION_OPTIONS,
+    mcpServersDelivery: "initialize",
     mcpServers: {
       [SERVER_NAME]: createChunkySdkMcpServer(threadId, emit, eventThreadId, workspace, repositoryLess),
       ...external.servers,

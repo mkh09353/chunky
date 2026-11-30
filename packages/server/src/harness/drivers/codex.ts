@@ -123,14 +123,15 @@ class TurnNotifications {
         break
       }
       case "error":
-        out.error(params.error?.message ?? "Codex turn error")
+        if (params.willRetry !== true) out.error(params.error?.message ?? "Codex turn error")
         break
       case "turn/completed":
         switch (params.turn.status) {
           case "completed": return "complete"
           case "interrupted": return "interrupted"
           case "failed":
-            if (!out.errored) out.error(params.turn.error?.message ?? "Codex turn failed")
+            if (params.turn.error?.message && params.turn.error.message !== out.errored) out.error(params.turn.error.message)
+            else if (!out.errored) out.error("Codex turn failed")
             return "error"
         }
     }

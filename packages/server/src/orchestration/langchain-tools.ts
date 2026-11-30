@@ -24,5 +24,9 @@ function toLangchain(def: OrchestrationTool) {
   )
 }
 
-/** Built once: tool objects are stateless (identity comes from config). */
-export const orchestrationLangchainTools = ORCHESTRATION_TOOLS.map(toLangchain)
+let tools: ReturnType<typeof toLangchain>[] | undefined
+
+/** Build on first use, once both the agent and orchestration registry are initialized. */
+export function orchestrationLangchainTools() {
+  return tools ??= ORCHESTRATION_TOOLS.map(toLangchain)
+}

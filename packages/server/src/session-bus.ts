@@ -31,10 +31,12 @@ export interface SessionBusImpl {
 }
 
 interface QueuedMessage {
-  /** The prompt handed to the model (includes the sender_info envelope). */
-  prompt: string
+  /** The prompt handed to the model (includes the sender_info envelope). A
+   *  function is resolved when the delivery actually starts, so a queued
+   *  message can absorb later additions (coalesced task results). */
+  prompt: string | (() => string)
   /** The visible message text (envelope stripped) for the transcript event. */
-  shown: string
+  shown: string | (() => string)
   /** Short human label of the sending session. */
   from: string
   /** Resolves when the delivered message's run completes. */
@@ -98,9 +100,11 @@ export function emitLiveToSession(sessionId: string, ev: AgentEvent): void {
 
 function startDelivery(sessionId: string, msg: QueuedMessage): void {
   const bus = impl!
-  bus.emitUserMessage(sessionId, msg.shown, msg.from)
+  const prompt = typeof msg.prompt === "function" ? msg.prompt() : msg.prompt
+  const shown = typeof msg.shown === "function" ? msg.shown() : msg.shown
+  bus.emitUserMessage(sessionId, shown, msg.from)
   void bus
-    .dispatch(sessionId, msg.prompt)
+    .dispatch(sessionId, prompt)
     .catch(() => {
       // dispatch/run errors surface on the TARGET's stream; the sender only
       // cares that the attempt finished.
@@ -118,7 +122,7 @@ function startDelivery(sessionId: string, msg: QueuedMessage): void {
  */
 export function deliverToSession(
   sessionId: string,
-  message: { prompt: string; shown: string; from: string },
+  message: { prompt: string | (() => string); shown: string | (() => string); from: string },
 ): { delivered: "now" | "queued"; done: Promise<void> } {
   if (!impl) throw new Error("session bus not installed (server not fully started)")
 

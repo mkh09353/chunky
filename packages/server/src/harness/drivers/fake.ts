@@ -34,7 +34,9 @@ export const fakeDriver: HarnessDriver = {
     const nativeId = req.resumeId ?? `fake-${req.sessionId}`
     const n = (turns.get(nativeId) ?? 0) + 1
     turns.set(nativeId, n)
-    const delay = Number(/FAKE_DELAY_MS=(\d+)/.exec(req.prompt)?.[1] ?? 0)
+    const plain = req.prompt.split("\n").filter((l) => !l.trim().startsWith("MCP ")).join("\n")
+    const delay = Number(/FAKE_DELAY_MS=(\d+)/.exec(plain)?.[1] ?? 0)
+    const after = Number(/FAKE_AFTER_MS=(\d+)/.exec(plain)?.[1] ?? 0)
     if (delay) await new Promise((r) => setTimeout(r, delay))
     if (req.signal.aborted) return { nativeSessionId: nativeId, finalText: out.finish("interrupted") }
     const results: string[] = []
@@ -49,6 +51,7 @@ export const fakeDriver: HarnessDriver = {
       out.toolEnd(id, r.ok, r.text)
       results.push(r.text)
     }
+    if (after) await new Promise((r) => setTimeout(r, after))
     const last = req.prompt.trim().split("\n").filter((l) => !l.startsWith("MCP ")).at(-1) ?? ""
     out.text(`echo(turn ${n}): ${last.slice(0, 400)}`)
     if (results.length) out.text(`\n\ntool results:\n${results.join("\n---\n")}`)

@@ -129,6 +129,21 @@ describe("multi-harness orchestration", () => {
     expect(again.persona.homeSessionId).toBe(sent.sessionId)
   })
 
+  test("results from several children are coalesced into one report-back turn", async () => {
+    const { sessionId: parent } = await api<{ sessionId: string }>("/api/sessions", { method: "POST", body: JSON.stringify({}) })
+    const t = (n: number) => `MCP delegate_task {"task":"FAKE_DELAY_MS=${300 + n * 50} part ${n}","title":"part ${n}","provider":"fake-harness"}`
+    // FAKE_AFTER_MS keeps the PARENT busy (after delegating) while the children finish.
+    await api(`/api/sessions/${parent}/messages`, { method: "POST", body: JSON.stringify({ text: `${t(1)}\n${t(2)}\n${t(3)}\nFAKE_AFTER_MS=1500 fan out` }) })
+    const text = await until(async () => {
+      const r = await api<{ tasks: any[] }>(`/api/sessions/${parent}/tasks`)
+      if (r.tasks.length !== 3 || r.tasks.some((x) => x.status !== "completed" || !x.delivered)) return null
+      const tx = await transcript(parent)
+      return tx.includes("echo(turn 2)") ? tx : null
+    })
+    expect(text).toContain("3 tasks finished")
+    expect(text).not.toContain("echo(turn 3)")
+  })
+
   test("thread_send to a finished child re-opens its task and reports back again", async () => {
     const { sessionId: parent } = await api<{ sessionId: string }>("/api/sessions", { method: "POST", body: JSON.stringify({}) })
     await api(`/api/sessions/${parent}/messages`, { method: "POST", body: JSON.stringify({ text: `MCP delegate_task {"task":"first pass","provider":"fake-harness"}\ngo` }) })

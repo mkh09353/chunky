@@ -15,6 +15,22 @@ import { captureOutput } from "../jsonrpc.ts"
 import { stringifyOutput, TurnEmitter } from "../turn-emitter.ts"
 
 const MCP_NAME = "chunky"
+/** The Claude Code version the bundled SDK was built against. Newer CLIs read
+ *  MCP servers over stdin at initialize, which keeps Chunky's per-session
+ *  bearer token off the process command line. */
+const SDK_CLAUDE_CODE_VERSION = "2.1.332"
+let installedVersion: string | undefined
+
+export function versionAtLeast(version: string | undefined, min: string): boolean {
+  const a = version?.match(/(\d+)\.(\d+)\.(\d+)/)
+  const b = min.match(/(\d+)\.(\d+)\.(\d+)/)
+  if (!a || !b) return false
+  for (let i = 1; i <= 3; i++) {
+    const d = Number(a[i]) - Number(b[i])
+    if (d !== 0) return d > 0
+  }
+  return true
+}
 const FALLBACK_MODELS = [
   { id: "default", name: "Claude Code default", reasoning: true },
   { id: "opus", name: "Opus (latest)", reasoning: true },
@@ -42,6 +58,7 @@ export function claudeCodeOptions(req: HarnessTurnRequest, abortController: Abor
     env: anthropicOAuthEnvironment(),
     abortController,
     ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
+    mcpServersDelivery: !executable || versionAtLeast(installedVersion, SDK_CLAUDE_CODE_VERSION) ? "initialize" : "argv",
     ...(model ? { model } : {}),
     ...(req.selection.effort ? { effort: req.selection.effort } : {}),
     // Full Claude Code: default tools, user/project/local settings, CLAUDE.md.
@@ -138,12 +155,14 @@ export const claudeCodeDriver: HarnessDriver = {
   providerId: "claude-code",
   label: "Claude Code",
   installHint: "Install with `curl -fsSL https://claude.ai/install.sh | bash`, then run `claude` once to sign in.",
+  binaryNames: ["claude"],
   capabilities: { resume: true, images: true, orchestrationTools: true, interrupt: true, effort: true },
 
   async detect() {
     const bin = resolveClaudeExecutable()
     if (!bin) return { installed: false, auth: "missing", detail: "claude not found on PATH" }
     const version = (await captureOutput(bin, ["--version"], 8000))?.split("\n")[0]?.trim()
+    installedVersion = version
     const ready = anthropicOAuthReady()
     return {
       installed: true,

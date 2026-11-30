@@ -19,7 +19,9 @@ export const HARNESS_DRIVERS: HarnessDriver[] = [
 ]
 
 const DETECT_TTL_MS = 30_000
-const detections = new Map<string, { at: number; value: HarnessDetection; pending?: Promise<HarnessDetection> }>()
+/** Completed detections only; an in-flight probe never masquerades as a result. */
+const detections = new Map<string, { at: number; value: HarnessDetection }>()
+const pending = new Map<string, Promise<HarnessDetection>>()
 
 export function harnessDriverForProvider(providerId: string): HarnessDriver | undefined {
   return HARNESS_DRIVERS.find((d) => d.providerId === providerId)
@@ -29,25 +31,26 @@ export function harnessDriver(id: string): HarnessDriver | undefined {
   return HARNESS_DRIVERS.find((d) => d.id === id)
 }
 
-/** Cached detection; refreshes in the background once stale. */
+/** Cached detection; probes when missing/stale or forced. */
 export async function detectHarness(driver: HarnessDriver, force = false): Promise<HarnessDetection> {
   const cached = detections.get(driver.id)
-  const fresh = cached && Date.now() - cached.at < DETECT_TTL_MS
-  if (cached && fresh && !force) return cached.value
-  if (cached?.pending) return cached.pending
-  const pending = driver.detect().catch((err): HarnessDetection => ({ installed: false, auth: "unknown", detail: (err as Error)?.message ?? String(err) }))
-  detections.set(driver.id, { at: cached?.at ?? 0, value: cached?.value ?? { installed: false, auth: "unknown" }, pending })
-  const value = await pending
-  detections.set(driver.id, { at: Date.now(), value })
-  return value
+  if (cached && !force && Date.now() - cached.at < DETECT_TTL_MS) return cached.value
+  const inflight = pending.get(driver.id)
+  if (inflight) return inflight
+  const probe = driver.detect()
+    .catch((err): HarnessDetection => ({ installed: false, auth: "unknown", detail: (err as Error)?.message ?? String(err) }))
+    .then((value) => { detections.set(driver.id, { at: Date.now(), value }); return value })
+    .finally(() => pending.delete(driver.id))
+  pending.set(driver.id, probe)
+  return probe
 }
 
-/** Last known detection without probing (for synchronous `ready()`). */
+/** Last completed detection without waiting (null before the first one);
+ *  refreshes in the background once stale. */
 export function cachedDetection(driver: HarnessDriver): HarnessDetection | null {
   const c = detections.get(driver.id)
-  if (!c) { void detectHarness(driver); return null }
-  if (Date.now() - c.at > DETECT_TTL_MS && !c.pending) void detectHarness(driver)
-  return c.value
+  if (!c || Date.now() - c.at > DETECT_TTL_MS) void detectHarness(driver)
+  return c?.value ?? null
 }
 
 export async function harnessInfo(driver: HarnessDriver, force = false): Promise<HarnessInfo> {
@@ -80,7 +83,10 @@ export function harnessProviderDef(driver: HarnessDriver): ProviderDef {
     harness: driver.id,
     ready: () => {
       const d = cachedDetection(driver)
-      return Boolean(d?.installed && d.auth !== "missing")
+      // Before the first async detection lands (e.g. resolving the active
+      // provider at boot), fall back to "is the binary on PATH".
+      if (!d) return Boolean(driver.binaryNames?.some((name) => Bun.which(name)))
+      return Boolean(d.installed && d.auth !== "missing")
     },
     authInfo: () => {
       const d = cachedDetection(driver)

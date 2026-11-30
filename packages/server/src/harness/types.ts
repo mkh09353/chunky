@@ -48,6 +48,8 @@ export interface HarnessDriver {
   providerId: string
   label: string
   installHint: string
+  /** Executable names, for a synchronous "is it installed" guess before detect() finishes. */
+  binaryNames?: string[]
   capabilities: HarnessCapabilities
   /** Probe binary + sign-in. Cheap enough to call on every provider list (cached by the registry). */
   detect(): Promise<HarnessDetection>

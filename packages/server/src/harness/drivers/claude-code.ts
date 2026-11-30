@@ -14,6 +14,7 @@ import type { HarnessDriver, HarnessTurnRequest, HarnessTurnResult } from "../ty
 import { captureOutput } from "../jsonrpc.ts"
 import { stringifyOutput, TurnEmitter } from "../turn-emitter.ts"
 import { claudeUserInput } from "./hitl-translation.ts"
+import { usageLimitMessage } from "../../usage-limit.ts"
 
 const MCP_NAME = "chunky"
 /** The Claude Code version the bundled SDK was built against. Newer CLIs read
@@ -151,6 +152,10 @@ export async function translateClaudeCode(messages: AsyncIterable<SDKMessage>, o
       }
       case "assistant": {
         const content: any[] = m.message?.content ?? []
+        if (usageLimitMessage(m.error)) {
+          failed = content.map((block) => block.type === "text" ? block.text : "").join("\n").trim() || m.error
+          if (!usageLimitMessage(failed)) failed = `${m.error}: ${failed}`
+        }
         for (const block of content) {
           if (block.type === "text" && !streamed) out.text(block.text)
           else if (block.type === "tool_use") out.toolStart(block.id, block.name, block.input)
@@ -177,7 +182,7 @@ export async function translateClaudeCode(messages: AsyncIterable<SDKMessage>, o
             cacheWriteTokens: u.cache_creation_input_tokens ?? 0,
           })
         }
-        if (m.subtype !== "success" || m.is_error) failed = (m.result || (m.errors ?? []).join("; ") || m.subtype) as string
+        if (m.subtype !== "success" || m.is_error) failed = (m.result || (m.errors ?? []).join("; ") || failed || m.subtype) as string
         finishInput?.()
         break
       }

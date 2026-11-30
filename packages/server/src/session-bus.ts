@@ -25,6 +25,7 @@ export interface SessionBusImpl {
   dispatch(sessionId: string, text: string, outputId?: string): Promise<void | boolean>
   /** Whether the session has an in-flight run right now. */
   isRunning(sessionId: string): boolean
+  isHeld?(sessionId: string): boolean
   /** Abort the session's in-flight run (if any). */
   interrupt?(sessionId: string): boolean
   signal?(sessionId: string): AbortSignal | undefined
@@ -130,8 +131,12 @@ function startDelivery(sessionId: string, msg: QueuedMessage): void {
 export function deliverToSession(
   sessionId: string,
   message: Pick<QueuedMessage, "prompt" | "shown" | "from" | "beforeStart" | "outputId">,
-  restart = false,
+  /** `true` (legacy) = restart: interrupt the current run and go first.
+   *  priority = jump ahead of other queued messages (usage-hold recovery). */
+  options: boolean | { restart?: boolean; priority?: boolean } = false,
 ): { delivered: "now" | "queued"; done: Promise<void>; succeeded: Promise<boolean> } {
+  const restart = typeof options === "boolean" ? options : options.restart === true
+  const priority = typeof options === "object" && options.priority === true
   if (!impl) throw new Error("session bus not installed (server not fully started)")
 
   let resolve!: (succeeded: boolean) => void
@@ -141,7 +146,7 @@ export function deliverToSession(
   const done = succeeded.then(() => undefined)
   const queued: QueuedMessage = { ...message, resolve }
 
-  if (impl.isRunning(sessionId) || queuedCount(sessionId) > 0) {
+  if (impl.isRunning(sessionId) || impl.isHeld?.(sessionId) || (!priority && queuedCount(sessionId) > 0)) {
     const q = queues.get(sessionId) ?? []
     if (q.length >= MAX_QUEUED) throw new Error(`session ${sessionId} already has ${MAX_QUEUED} queued messages`)
     if (restart) q.unshift(queued)
@@ -159,7 +164,7 @@ export function deliverToSession(
 /** Called by index.ts whenever a session's run finishes: if messages are parked
  *  behind it, start the next one. (Also self-called between queued messages.) */
 export function drainQueue(sessionId: string): void {
-  if (!impl || impl.isRunning(sessionId)) return
+  if (!impl || impl.isRunning(sessionId) || impl.isHeld?.(sessionId)) return
   const q = queues.get(sessionId)
   const next = q?.shift()
   if (!next) {

@@ -58,6 +58,11 @@ async function runFakeTurn(req: Parameters<HarnessDriver["runTurn"]>[0], steered
     const after = Number(/FAKE_AFTER_MS=(\d+)/.exec(plain)?.[1] ?? 0)
     if (delay) await new Promise((r) => setTimeout(r, delay))
     if (req.signal.aborted) return { nativeSessionId: nativeId, finalText: out.finish("interrupted") }
+    const resetMs = /^FAKE_USAGE_LIMIT resets_in_ms=(\d+)/m.exec(req.prompt)?.[1]
+    if (resetMs) {
+      out.error(`You've hit your usage limit. Try again in ${resetMs}ms.`)
+      return { nativeSessionId: nativeId, finalText: out.finish("error") }
+    }
     const results: string[] = []
     for (const line of req.prompt.split("\n")) {
       if (line.trim() === "MCP_LIST" && req.mcp) {

@@ -12,7 +12,7 @@ export * from "./features/previews.ts"
 import type { HitlEvent } from "./features/hitl.ts"
 import type { McpSurfaceEvent } from "./features/mcp-surface.ts"
 import type { LifecycleEvent } from "./features/lifecycle.ts"
-import type { SecretsEvent } from "./features/secrets.ts"
+import type { SecretsEvent, UsageHold } from "./features/secrets.ts"
 import type { PreviewsEvent } from "./features/previews.ts"
 export type { ArtifactHtmlEvent, ArtifactVideoEvent, PreviewsEvent } from "./features/previews.ts"
 import type { OrchestrationTask, PersonaUpdate, HarnessInfo } from "./orchestration.ts"
@@ -506,6 +506,7 @@ export interface SessionSummary {
   taskId?: string
   taskStatus?: "running" | "completed" | "failed" | "cancelled"
   hasPendingRequest?: boolean
+  usageHold?: UsageHold
   /** Pinned provider (e.g. `codex-cli`, `cursor`) when the session runs on one. */
   provider?: string
   model?: string

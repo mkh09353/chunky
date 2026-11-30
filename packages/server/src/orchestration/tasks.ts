@@ -27,6 +27,7 @@ import type { Effort } from "../settings.ts"
 import { hitlDelivery } from "./hitl-delivery.ts"
 import { hasPendingRequest, waitForPendingRequest } from "./hitl-requests.ts"
 import { freshHarnessContext } from "../harness/run.ts"
+import { cancelUsageHold, usageHoldFor } from "../usage-holds.ts"
 
 const RESULT_CAP = 12_000
 const MAX_RUNNING_PER_PARENT = Number(process.env.CHUNKY_MAX_RUNNING_TASKS) || 6
@@ -217,6 +218,11 @@ function attachCompletion(taskId: string, done: Promise<void>): void {
   void p.finally(() => { if (watchers.get(taskId) === p) watchers.delete(taskId) })
 }
 
+export function trackResumedTask(sessionId: string, done: Promise<void>): void {
+  const task = Tasks.forChild(sessionId)
+  if (task?.status === "running") attachCompletion(task.taskId, done)
+}
+
 /** Did the child's most recent run end in an error with no answer? */
 function lastRunFailed(sessionId: string): string | null {
   const recent = Store.recentHistoryWithSeq(sessionId, 60)
@@ -234,6 +240,7 @@ function lastRunFailed(sessionId: string): string | null {
 function completeTask(taskId: string): OrchestrationTask | null {
   const current = Tasks.get(taskId)
   if (!current || current.status !== "running") return current
+  if (usageHoldFor(current.childSessionId)) return current
   const answer = Store.lastAssistantText(current.childSessionId)
   const failure = lastRunFailed(current.childSessionId)
   const result = answer ? (answer.length > RESULT_CAP ? `${answer.slice(0, RESULT_CAP)}\n…(truncated; read the full thread with thread_read)` : answer) : null
@@ -343,15 +350,17 @@ export async function cancelTask(ref: string, reason?: string): Promise<Orchestr
   if (output) RunOutputs.markMissing(output.id)
   const finished = Tasks.finish(task.taskId, "cancelled", Store.lastAssistantText(task.childSessionId), reason ?? "cancelled")!
   interruptSession(task.childSessionId)
+  cancelUsageHold(task.childSessionId)
   emitTask(finished)
   return finished
 }
 
-export function taskStatus(ref: string): OrchestrationTask & { running: boolean } {
+export function taskStatus(ref: string): OrchestrationTask & { running: boolean; heldUntil?: number } {
   const task = Tasks.resolve(ref)
   if (!task) throw new Error(`unknown task "${ref}"`)
   if (task.status !== "running") Tasks.markDelivered(task.taskId)
-  return { ...task, running: sessionIsRunning(task.childSessionId) }
+  const hold = task.status === "running" ? usageHoldFor(task.childSessionId) : null
+  return { ...task, running: !!hold || sessionIsRunning(task.childSessionId), ...(hold ? { heldUntil: hold.resumeAt } : {}) }
 }
 
 /** Wait (bounded) for a task to settle; returns the latest snapshot. */
@@ -439,7 +448,7 @@ export async function sendToThread(
 export function reconcileOrphanedTasks(): void {
   RunOutputs.markOrphansMissing()
   for (const task of Tasks.running()) {
-    if (sessionIsRunning(task.childSessionId)) continue
+    if (sessionIsRunning(task.childSessionId) || usageHoldFor(task.childSessionId)) continue
     const answer = Store.lastAssistantText(task.childSessionId)
     Tasks.finish(task.taskId, answer ? "completed" : "failed", answer, answer ? null : "server restarted before the task finished")
   }

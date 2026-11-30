@@ -171,10 +171,14 @@ import { drainQueue, installSessionBus } from "./session-bus.ts"
 import { serveArtifactView } from "./orchestration/features/preview-artifacts.ts"
 import { handleMcpRequest, setMcpBaseUrl } from "./orchestration/mcp-http.ts"
 import { handleOrchestrationRoute, installOrchestrationNotifier, orchestrationFields } from "./orchestration/routes.ts"
-import { reconcileOrphanedTasks } from "./orchestration/tasks.ts"
 import { reconcileOrphanedRequests } from "./orchestration/hitl-requests.ts"
 import { installHitlDelivery, mutateQueue, promoteQueuedPrompt, type HitlMessage } from "./orchestration/hitl-delivery.ts"
 import { steerHarness } from "./harness/run.ts"
+import { cancelTask, reconcileOrphanedTasks, trackResumedTask } from "./orchestration/tasks.ts"
+import { Tasks } from "./orchestration/db.ts"
+import { cancelUsageHold, listUsageHolds, startUsageHoldRecovery, stopUsageHoldRecovery, usageHoldFor } from "./usage-holds.ts"
+import { cancelSecretRequests } from "./secret-requests.ts"
+import { rearmSecretFileExpiry } from "./secret-store.ts"
 import { startPersonaScheduler, stopPersonaScheduler } from "./orchestration/personas.ts"
 import { noteOrganizationEvent, noteThreadActivity, startSnoozeScheduler, stopSnoozeScheduler } from "./orchestration/thread-organization.ts"
 import { startScheduleScheduler, stopScheduleScheduler } from "./orchestration/scheduled-tasks.ts"
@@ -374,6 +378,7 @@ function emitTo(sessionId: string, ev: AgentEvent): void {
   const persist = ev.type !== "tool.progress" && ev.type !== "session.rewound" && ev.type !== "background.changed" && ev.type !== "ports.changed" && ev.type !== "context.compaction_failed"
   if (persist) coalescePersistedMessage(sessionId, ev)
   noteOrganizationEvent(sessionId, ev)
+  if (ev.type === "usage.hold" || ev.type === "usage.resumed" || ev.type === "usage.hold_cancelled") notifyShellSessionChanged(sessionId)
   const set = live.get(sessionId)
   if (!set) return
   const legacyFrame = encoder.encode(sse(ev))
@@ -395,7 +400,7 @@ function emitTo(sessionId: string, ev: AgentEvent): void {
 /** Root run OR any live delegate — the same rule the per-repo list route uses,
  *  so shell rows and /api/sessions can never disagree about a session. */
 function sessionBusy(sessionId: string): boolean {
-  return running.has(sessionId) || hasLiveThreadDelegates(sessionId) || hasRunningDetachedSpawns(sessionId)
+  return running.has(sessionId) || hasLiveThreadDelegates(sessionId) || hasRunningDetachedSpawns(sessionId) || usageHoldFor(sessionId) !== null
 }
 
 /** Store + registry reads behind the repo/branch/worktree summary fields. The
@@ -594,6 +599,7 @@ function startRun(
       if (turn === 1 || turn === 2) void autoTitleSession(sessionId, turn, (ev) => emitTo(sessionId, ev))
       requestLifetime.abort()
       if (running.get(sessionId) === ac) {
+        cancelSecretRequests(sessionId)
         running.delete(sessionId)
         noteThreadActivity(sessionId, "finish")
         requestSignals.delete(sessionId)
@@ -613,16 +619,7 @@ function startRun(
         }
         promptQueues.set(sessionId, queue)
       }
-      if (!running.has(sessionId)) {
-        const next = promptQueues.get(sessionId)?.shift()
-        if (next) {
-          queueBusy.add(sessionId)
-          emitTo(sessionId, { type: "queue.changed", sessionId, entries: promptQueues.get(sessionId)?.snapshot() ?? [], running: false })
-          startQueuedPrompt(sessionId, next)
-        } else {
-          emitTo(sessionId, { type: "queue.changed", sessionId, entries: [], running: false })
-        }
-      }
+      drainPromptQueue(sessionId)
     })
   runDone.set(sessionId, done)
   return done
@@ -636,6 +633,16 @@ function drainInterjections(sessionId: string) {
   return notes
 }
 
+function drainPromptQueue(sessionId: string): void {
+  if (running.has(sessionId)) return
+  const queue = promptQueues.get(sessionId)
+  const next = usageHoldFor(sessionId) ? undefined : queue?.shift()
+  emitTo(sessionId, { type: "queue.changed", sessionId, entries: queue?.snapshot() ?? [], running: false })
+  if (!next) return
+  queueBusy.add(sessionId)
+  startQueuedPrompt(sessionId, next)
+}
+
 /** Abort any in-flight turn for a session, then start a fresh agent run.
  *  Shared by the message route and the goal set/resume routes (a goal kickoff
  *  is just a run whose prompt the server supplies). */
@@ -647,6 +654,7 @@ function dispatchRun(
   turn?: number,
 ): void {
   running.get(sessionId)?.abort()
+  cancelSecretRequests(sessionId)
   void startRun(sessionId, text, images, options, turn)
 }
 
@@ -679,7 +687,7 @@ async function deliverMessage(
   if (retiring) return retiring
   if (visibleText) Store.setTitleIfDefault(sessionId, visibleText)
 
-  if (running.has(sessionId) || queueBusy.has(sessionId)) {
+  if (running.has(sessionId) || queueBusy.has(sessionId) || usageHoldFor(sessionId)) {
     const queue = promptQueues.get(sessionId) ?? new PromptQueue()
     try { queue.enqueue({ prompt: text, shown: visibleText, images, kind: "prompt" }) }
     catch { return json({ error: "prompt queue is full" }, 429) }
@@ -823,10 +831,14 @@ installSessionBus({
   signal(sessionId) {
     return requestSignals.get(sessionId)
   },
+  isHeld(sessionId) {
+    return usageHoldFor(sessionId) !== null
+  },
   interrupt(sessionId) {
     const ac = running.get(sessionId)
     if (!ac) return false
     ac.abort()
+    cancelSecretRequests(sessionId)
     return true
   },
 })
@@ -834,7 +846,7 @@ installSessionBus({
 // Background tasks must not inherit an ambient tool-call AsyncLocalStorage
 // context: their wake turns belong exclusively to their owning session.
 installBackgroundDispatcher({
-  isRunning: (sessionId) => running.has(sessionId),
+  isRunning: (sessionId) => running.has(sessionId) || usageHoldFor(sessionId) !== null,
   wake(sessionId, prompt, shownText, from, provenance) {
     const turn = beginUserTurn(sessionId, shownText)
     emitTo(sessionId, { type: "message.user", text: shownText, from: from ?? "monitor" })
@@ -1067,7 +1079,7 @@ const server = Bun.serve(withRequestLog(withCors({
     // ---- Remote MCP / OAuth routes ----
     if (req.method === "GET" && pathname === ROUTES.mcpServers) {
       const configured = loadSettings().mcpServers ?? {}
-      const servers = Object.entries(configured).map(([id, cfg]) => ({ id, url: cfg.url, enabled: cfg.enabled !== false, status: cfg.enabled === false ? "unconfigured" as const : isMcpAuthorized(id) ? "connected" as const : "needs-auth" as const }))
+      const servers = Object.entries(configured).map(([id, cfg]) => ({ id, url: cfg.type === "stdio" ? "" : cfg.url, enabled: cfg.enabled !== false, status: cfg.enabled === false ? "unconfigured" as const : isMcpAuthorized(id) ? "connected" as const : "needs-auth" as const }))
       return json({ servers } satisfies McpServersResponse)
     }
     const mcpMatch = pathname.match(/^\/api\/mcp\/([^/]+)\/(authorize|status|logout)$/)
@@ -2575,6 +2587,7 @@ const server = Bun.serve(withRequestLog(withCors({
         const ac = running.get(sessionId)
         if (ac) ac.abort()
         else reconcileStaleRun(sessionId)
+        cancelSecretRequests(sessionId)
         interjections.delete(sessionId)
         return new Response(null, { status: 202, headers: corsHeaders(req) })
       }
@@ -2628,6 +2641,9 @@ const server = Bun.serve(withRequestLog(withCors({
           }
 
           // Set a new objective and immediately start working toward it.
+          if (usageHoldFor(sessionId) && ((typeof body.objective === "string" && body.objective.trim()) || body.action === "resume")) {
+            return json({ error: "Resume or cancel the usage hold before starting a goal." }, 409)
+          }
           if (typeof body.objective === "string" && body.objective.trim()) {
             const now = Date.now()
             const maxTurns =
@@ -2661,10 +2677,12 @@ const server = Bun.serve(withRequestLog(withCors({
           // Lifecycle actions on an existing goal.
           if (body.action === "pause") {
             running.get(sessionId)?.abort() // stop the in-flight turn; the loop halts
+            cancelSecretRequests(sessionId)
             const paused = Store.updateGoal(sessionId, { status: "paused" })
             if (paused) {
               emitTo(sessionId, { type: "goal.update", sessionId, goal: toSnapshot(paused), message: "⏸ Goal paused." })
             }
+            cancelUsageHold(sessionId)
             return json({ goal: paused ? toSnapshot(paused) : null })
           }
           if (body.action === "resume") {
@@ -2685,7 +2703,9 @@ const server = Bun.serve(withRequestLog(withCors({
           }
           if (body.action === "clear") {
             running.get(sessionId)?.abort()
+            cancelSecretRequests(sessionId)
             Store.clearGoal(sessionId)
+            cancelUsageHold(sessionId)
             emitTo(sessionId, { type: "goal.update", sessionId, goal: null, message: "Goal cleared." })
             return json({ goal: null })
           }
@@ -2762,7 +2782,7 @@ if (startupVersion) {
   timer.unref?.()
   stopVersionStalenessPoller = () => clearInterval(timer)
 }
-const runArchiveSweep = () => void sweepArchives(Date.now(), new Set(running.keys())).catch((error) => console.warn(`[archive] sweep failed: ${(error as Error).message}`))
+const runArchiveSweep = () => void sweepArchives(Date.now(), new Set([...running.keys(), ...listUsageHolds().map((hold) => hold.sessionId)])).catch((error) => console.warn(`[archive] sweep failed: ${(error as Error).message}`))
 // Delay the boot sweep so its full event scan does not compete with client startup.
 const archiveBootSweep = setTimeout(runArchiveSweep, ARCHIVE_BOOT_SWEEP_DELAY_MS)
 archiveBootSweep.unref()
@@ -2791,6 +2811,7 @@ const shutdown = () => {
   stopPersonaScheduler()
   stopSnoozeScheduler()
   stopScheduleScheduler()
+  stopUsageHoldRecovery()
   shutdownHarnesses()
   server.stop(true)
 }
@@ -2799,6 +2820,16 @@ process.once("SIGINT", shutdown)
 
 setMcpBaseUrl(`http://127.0.0.1:${server.port}`)
 installOrchestrationNotifier((sessionId) => notifyShellSessionChanged(sessionId))
+rearmSecretFileExpiry()
+startUsageHoldRecovery({
+  onResumed: trackResumedTask,
+  onCancelled(sessionId) {
+    const task = Tasks.forChild(sessionId)
+    if (task?.status === "running") void cancelTask(task.taskId, "usage hold cancelled")
+    drainQueue(sessionId)
+    drainPromptQueue(sessionId)
+  },
+})
 try { reconcileOrphanedTasks() } catch (err) { console.warn("[@chunky/server] task reconcile failed", err) }
 try { reconcileOrphanedRequests() } catch (err) { console.warn("[@chunky/server] request reconcile failed", err) }
 startPersonaScheduler()

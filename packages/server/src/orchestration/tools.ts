@@ -160,6 +160,7 @@ export const CORE_TOOLS: OrchestrationTool[] = [
         `task ${t.taskId} · ${t.status}${t.running ? " (child running)" : ""} · ${t.provider}${t.model ? `/${t.model}` : ""}`,
         `title: ${t.title}`,
         `child session: ${t.childSessionId}`,
+        t.heldUntil ? `held until ${new Date(t.heldUntil).toISOString()}` : "",
         t.error ? `error: ${t.error}` : "",
         t.result ? `\nresult:\n${t.result}` : "",
         renderOutput(t.output, t.outputMissing),
